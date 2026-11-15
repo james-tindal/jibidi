@@ -1,0 +1,27 @@
+{
+  "name": "jibidi",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "0BSD",
+  "bin": {
+    "jibidi": "dist/publish.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0",
+    "npm-build-fixture": "npm:npm@10.9.4",
+    "pnpm-build-fixture": "npm:pnpm@10.20.0",
+    "pnpm-stage-fixture": "npm:pnpm@12.21.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "build": "tsc && cp publish.yml dist/publish.yml",
+    "prepack": "npm run build"
+  }
+}
