@@ -6,18 +6,23 @@ import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const command = (file: string, args: string[], cwd: string, env = process.env) =>
-  new Promise<void>((resolve, reject) => {
-    const child = spawn(file, args, { cwd, env, stdio: 'inherit' })
+  new Promise<string>((resolve, reject) => {
+    const child = spawn(file, args, { cwd, env, stdio: ['inherit', 'pipe', 'inherit'] })
+    let output = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk
+      process.stdout.write(chunk)
+    })
     child.on('error', reject)
-    child.on('exit', (code, signal) => {
-      if (code === 0) resolve()
+    child.on('close', (code, signal) => {
+      if (code === 0) resolve(output)
       else reject(new Error(`${file} ${args.join(' ')} failed (${signal ?? code}).`))
     })
   })
 
 export type Manager = { name: 'npm' | 'pnpm'; version: string }
-export type Package = { packageManager?: string }
-export type RunManager = (args: string[], cwd: string) => Promise<void>
+export type Package = { name: string; version: string; packageManager?: string }
+export type RunManager = (args: string[], cwd: string) => Promise<string>
 type Dependencies = {
   package: Package
   root: string
@@ -30,7 +35,7 @@ type Dependencies = {
 
 export const publishingManager: Manager = { name: 'pnpm', version: '12.21.0' }
 
-export function buildManager(pkg: Package): Manager {
+export function buildManager(pkg: Pick<Package, 'packageManager'>): Manager {
   if (pkg.packageManager === undefined) return publishingManager
   const match = /^(npm|pnpm)@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+sha\d+\.[a-fA-F0-9]+)?$/.exec(pkg.packageManager)
   if (!match) throw new Error(`Unsupported packageManager: ${pkg.packageManager}. Expected an exact npm or pnpm version.`)
@@ -54,10 +59,28 @@ export async function stage(dependencies: Dependencies) {
   const files = await tarballs()
   if (files.length !== 1) throw new Error(`Expected one packed tarball; found ${files.length}. Nothing staged.`)
   const artifact = resolve(artifacts, files[0])
-  report(`Staging ${artifact} with ${publishingManager.name}@${publishingManager.version}`)
   const upload = manager.name === publishingManager.name && manager.version === publishingManager.version
     ? build : await install(publishingManager)
+  const { name, version } = dependencies.package
+  const existing = stagedVersions(await upload(['stage', 'list', name, '--json'], root)).filter(entry => entry.version === version)
+  // The stage listing does not expose a verifiable source commit, so an existing staged version is never reused or uploaded again.
+  if (existing.length > 0) {
+    throw new Error(`${name}@${version} is already staged (${existing.map(entry => entry.id).join(', ')}). Nothing uploaded. Inspect with npm stage view <id>, then approve or reject it.`)
+  }
+  report(`Staging ${artifact} with ${publishingManager.name}@${publishingManager.version}`)
   await upload(['--pm-on-fail=ignore', 'stage', 'publish', artifact, '--access', 'public', '--provenance', '--ignore-scripts'], root)
+}
+
+export function stagedVersions(listing: string): { id: string; version: string }[] {
+  const entries: unknown = JSON.parse(listing)
+  if (!Array.isArray(entries)) throw new Error('stage list did not return an array. Nothing uploaded.')
+  return entries.map(entry => {
+    if (entry === null || typeof entry !== 'object' || !('id' in entry) || !('version' in entry)
+      || typeof entry.id !== 'string' || typeof entry.version !== 'string') {
+      throw new Error('Unexpected stage list entry. Nothing uploaded.')
+    }
+    return { id: entry.id, version: entry.version }
+  })
 }
 
 export function managerEnvironment(binDirectory: string): NodeJS.ProcessEnv {

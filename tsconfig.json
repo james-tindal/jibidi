@@ -3,7 +3,8 @@
     "target": "ES2022",
     "module": "NodeNext",
     "strict": true,
+    "rewriteRelativeImportExtensions": true,
     "outDir": "dist"
   },
-  "include": ["publish.ts", "stage.ts"]
+  "include": ["publish.ts", "stage.ts", "release-commit.ts"]
 }
