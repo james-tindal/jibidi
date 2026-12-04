@@ -24,7 +24,14 @@ jobs:
           registry-url: https://registry.npmjs.org/
 
       - name: Install jibidi
-        run: npm install --prefix "$RUNNER_TEMP/jibidi" jibidi
+        run: |
+          if [ "$(node -p "require('./package.json').name")" = jibidi ]; then
+            npm ci
+            npm run build
+            npm install --prefix "$RUNNER_TEMP/jibidi" .
+          else
+            npm install --prefix "$RUNNER_TEMP/jibidi" jibidi
+          fi
 
       - name: Stage package with provenance
         run: node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/stage.js"
