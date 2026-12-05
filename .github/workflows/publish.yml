@@ -25,13 +25,9 @@ jobs:
 
       - name: Install jibidi
         run: |
-          if [ "$(node -p "require('./package.json').name")" = jibidi ]; then
-            npm ci
-            npm run build
-            npm install --prefix "$RUNNER_TEMP/jibidi" .
-          else
-            npm install --prefix "$RUNNER_TEMP/jibidi" jibidi
-          fi
+          npm ci
+          npm run build
+          npm install --prefix "$RUNNER_TEMP/jibidi" .
 
       - name: Stage package with provenance
         run: node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/stage.js"

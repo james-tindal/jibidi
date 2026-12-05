@@ -346,7 +346,7 @@ async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }
   await command('git', ['init', '--initial-branch=main'])
   await writeFile(join(checkout, 'package.json'), JSON.stringify({ name: 'example-package', version: '1.2.3' }) + '\n')
   await mkdir(join(checkout, '.github', 'workflows'), { recursive: true })
-  await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./publish.yml', import.meta.url)))
+  await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url)))
   await command('git', ['add', 'package.json', '.github/workflows/publish.yml'])
   await command('git', ['commit', '-m', 'initial'])
   await command('git', ['remote', 'add', 'origin', remote])
@@ -383,7 +383,7 @@ async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }
   f.dependencies.package = async () => JSON.parse(await readFile(join(checkout, 'package.json'), 'utf8'))
   f.dependencies.installWorkflow = async () => {
     await mkdir(join(checkout, '.github', 'workflows'), { recursive: true })
-    await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./publish.yml', import.meta.url)))
+    await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url)))
   }
   return { ...f, root, checkout, remote, initial, command, releases }
 }
@@ -870,7 +870,7 @@ test('real Git: installs a missing remote workflow in a separate commit in the r
   assert.equal((await f.command('git', ['log', '-1', '--format=%s', 'HEAD^'])).trim(), 'add npm staging workflow')
   assert.equal((await f.command('git', ['rev-parse', 'HEAD^^'])).trim(), before)
   assert.equal((await f.command('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD^'])).trim(), '.github/workflows/publish.yml')
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'show', 'main:.github/workflows/publish.yml'])), await readFile(new URL('./publish.yml', import.meta.url), 'utf8'))
+  assert.equal((await f.command('git', ['--git-dir', f.remote, 'show', 'main:.github/workflows/publish.yml'])), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url), 'utf8'))
   assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), (await f.command('git', ['rev-parse', 'HEAD'])).trim())
   assert.deepEqual(f.approved, ['local-release-stage'])
 })
