@@ -410,6 +410,27 @@ async function publishStaged(name: string, version: string, published: Published
   const { run, report, sleep, approve } = dependencies
   const tag = `v${version}`
   const { sha } = published
+  if (published.reconciled) {
+    const stages: unknown = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
+    if (!Array.isArray(stages)) throw new Error('npm stage list did not return an array.')
+    if (stages.some(stage => stage !== null && typeof stage === 'object' && stage.packageName === name && stage.version === version)) {
+      const stageId = selectStage(stages, name, version)
+      const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
+        'run', 'list', '--workflow', 'publish.yml', '--branch', tag, '--commit', sha,
+        '--event', 'push', '--status', 'success', '--limit', '1000', '--json', 'databaseId,headSha',
+      ]))
+      for (const candidate of runs) {
+        if (candidate.headSha !== sha) continue
+        if ((await dependencies.stageId(candidate.databaseId)).trim() !== stageId) continue
+        report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
+        approve(stageId)
+        report(`Published ${name}@${version}`)
+        await ensureGithubRelease(dependencies, name, version, sha, false)
+        return
+      }
+      throw new Error(`No workflow at ${short(sha)} identifies staged ${name}@${version} (${stageId}). No approval attempted.`)
+    }
+  }
   report(`Waiting for publish.yml at ${tag}`)
   const id = await workflowRun(run, sleep, tag, sha)
   let reconciled = published.reconciled

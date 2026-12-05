@@ -675,6 +675,7 @@ test('real Git: an unchanged release commit reruns its failed action after confi
   const run = f.dependencies.run
   let rerun = false
   f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'stage' && !rerun) return '[]'
     if (file === 'gh' && args[0] === 'run' && args[1] === 'view' && args.includes('--json') && !rerun) {
       return JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'failed-run', jobs: [] })
     }
@@ -688,6 +689,36 @@ test('real Git: an unchanged release commit reruns its failed action after confi
   assert.match(f.prompts[0], /Rerun failed publish action 42 for v1.2.4 at /)
   assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), before)
   assert.equal((await f.dependencies.package()).version, '1.2.4')
+})
+
+test('real Git: resumes an existing stage from its matching workflow artifact', async t => {
+  const f = await localRelease(t)
+  await publish('patch', f.dependencies)
+  const sha = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
+  const run = f.dependencies.run
+  f.dependencies.run = async (file, args) => {
+    if (file === 'gh' && args[0] === 'run' && args[1] === 'list' && args.includes('--status')) {
+      return JSON.stringify([{ databaseId: 43, headSha: sha }, { databaseId: 42, headSha: sha }])
+    }
+    return run(file, args)
+  }
+  f.dependencies.stageId = async id => id === 42 ? 'local-release-stage' : 'another-stage'
+  f.approved.length = 0
+  await publish('current', f.dependencies)
+  assert.deepEqual(f.approved, ['local-release-stage'])
+})
+
+test('real Git: refuses an existing stage without a matching workflow artifact', async t => {
+  const f = await localRelease(t)
+  await publish('patch', f.dependencies)
+  const run = f.dependencies.run
+  f.dependencies.run = async (file, args) => {
+    if (file === 'gh' && args[0] === 'run' && args[1] === 'list' && args.includes('--status')) return '[]'
+    return run(file, args)
+  }
+  f.approved.length = 0
+  await assert.rejects(publish('current', f.dependencies), /No workflow .* identifies staged/)
+  assert.deepEqual(f.approved, [])
 })
 
 test('real Git: declining the relocation leaves history and local/remote tags unchanged', async t => {
