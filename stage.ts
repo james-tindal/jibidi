@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { access, mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises'
+import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -68,7 +68,14 @@ export async function stage(dependencies: Dependencies) {
     throw new Error(`${name}@${version} is already staged (${existing.map(entry => entry.id).join(', ')}). Nothing uploaded. Inspect with npm stage view <id>, then approve or reject it.`)
   }
   report(`Staging ${artifact} with ${publishingManager.name}@${publishingManager.version}`)
-  await upload(['--pm-on-fail=ignore', 'stage', 'publish', artifact, '--access', 'public', '--provenance', '--ignore-scripts'], root)
+  const output = await upload(['--pm-on-fail=ignore', 'stage', 'publish', artifact, '--access', 'public', '--provenance', '--ignore-scripts', '--json', '--reporter=silent'], root)
+  const summary: unknown = JSON.parse(output)
+  if (summary === null || typeof summary !== 'object' || !(name in summary)) throw new Error(`Missing publish summary for ${name}.`)
+  const entry: unknown = summary[name as keyof typeof summary]
+  if (entry === null || typeof entry !== 'object' || !('stageId' in entry) || typeof entry.stageId !== 'string' || !entry.stageId.trim()) {
+    throw new Error(`Missing stage ID for ${name}@${version}.`)
+  }
+  return entry.stageId
 }
 
 export function stagedVersions(listing: string): { id: string; version: string }[] {
@@ -97,7 +104,7 @@ async function main() {
   const artifacts = join(workspace, 'artifacts')
   await mkdir(artifacts)
   try {
-    await stage({
+    const stageId = await stage({
       package: JSON.parse(await readFile(join(root, 'package.json'), 'utf8')),
       root,
       artifacts,
@@ -124,6 +131,7 @@ async function main() {
       tarballs: async () => (await readdir(artifacts)).filter(name => name.endsWith('.tgz')),
       report: console.log,
     })
+    if (process.env.JIBIDI_STAGE_ID_PATH) await writeFile(process.env.JIBIDI_STAGE_ID_PATH, stageId)
   } finally {
     await rm(workspace, { recursive: true, force: true })
   }

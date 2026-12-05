@@ -22,6 +22,7 @@ type Dependencies = {
   sleep: (milliseconds: number) => Promise<void>
   approve: (id: string) => void
   installWorkflow: () => Promise<void>
+  stageId: (runId: number) => Promise<string>
   package: () => Promise<Package>
 }
 type Workflow = {
@@ -448,6 +449,10 @@ async function publishStaged(name: string, version: string, published: Published
   report(`Looking up staged ${name}@${version}`)
   const stages = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
   const stageId = selectStage(stages, name, version)
+  const workflowStageId = (await dependencies.stageId(id)).trim()
+  if (!workflowStageId || workflowStageId !== stageId) {
+    throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
+  }
   report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
   approve(stageId)
   report(`Published ${name}@${version}`)
@@ -536,6 +541,15 @@ async function main() {
   try {
     await publish(args, {
       run: async (file, args) => (await exec(file, args, { maxBuffer: 64 * 1024 * 1024 })).stdout,
+      async stageId(runId) {
+        const directory = await mkdtemp(join(tmpdir(), 'jibidi-stage-id-'))
+        try {
+          await exec('gh', ['run', 'download', String(runId), '--name', 'jibidi-stage-id', '--dir', directory])
+          return await readFile(join(directory, 'jibidi-stage-id'), 'utf8')
+        } finally {
+          await rm(directory, { recursive: true, force: true })
+        }
+      },
       confirm: async message => /^(y|yes)$/i.test((await terminal.question(`${message} [y/N] `)).trim()),
       async choose(message, options) {
         console.log(message)

@@ -22,7 +22,7 @@ function fixture(packageManager?: string) {
       installs.push(manager)
       return async (args: string[], cwd: string): Promise<string> => {
         calls.push(`${manager.name}@${manager.version} ${args.join(' ')} in ${cwd}`)
-        return args[1] === 'list' ? '[]' : ''
+        return args[1] === 'list' ? '[]' : args.includes('publish') ? JSON.stringify({ fixture: { stageId: 'stage-1' } }) : ''
       }
     },
     hasFile: async (_path: string) => false,
@@ -42,13 +42,13 @@ test('honors npm and pnpm pins, including Corepack integrity suffixes', () => {
 
 test('old npm prepares the artifact and recent pnpm stages that tarball without lifecycle scripts', async () => {
   const f = fixture('npm@10.9.4')
-  await stage(f.dependencies)
+  assert.equal(await stage(f.dependencies), 'stage-1')
   assert.deepEqual(f.installs, [{ name: 'npm', version: '10.9.4' }, publishingManager])
   assert.deepEqual(f.calls, [
     'npm@10.9.4 install in /project',
     'npm@10.9.4 pack --pack-destination /artifacts in /project',
     `pnpm@${publishingManager.version} stage list fixture --json in /project`,
-    `pnpm@${publishingManager.version} --pm-on-fail=ignore stage publish /artifacts/package.tgz --access public --provenance --ignore-scripts in /project`,
+    `pnpm@${publishingManager.version} --pm-on-fail=ignore stage publish /artifacts/package.tgz --access public --provenance --ignore-scripts --json --reporter=silent in /project`,
   ])
 })
 
@@ -137,8 +137,8 @@ fs.appendFileSync('build-count.txt', 'built\\n')
               cwd,
               env: { ...managerEnvironment(bin), CI: 'true', npm_config_offline: 'true' },
             })
-            assert.match(result.stdout, /would stage/)
-            return ''
+            assert.ok(JSON.parse(result.stdout))
+            return JSON.stringify({ 'jibidi-fixture': { stageId: 'stage-1' } })
           }
           await exec(executable, args, {
             cwd,
@@ -190,6 +190,16 @@ test('uploads when only other versions are staged', async () => {
   }
   await stage(f.dependencies)
   assert.equal(f.calls.some(call => call.includes('stage publish')), true)
+})
+
+test('rejects a publish response without a stage ID', async () => {
+  const f = fixture()
+  const install = f.dependencies.install
+  f.dependencies.install = async manager => {
+    const run = await install(manager)
+    return async (args, cwd) => args.includes('publish') ? JSON.stringify({ fixture: {} }) : run(args, cwd)
+  }
+  await assert.rejects(stage(f.dependencies), /Missing stage ID/)
 })
 
 test('a malformed stage listing prevents upload', () => {

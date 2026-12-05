@@ -37,3 +37,11 @@ jobs:
         run: node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/stage.js"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          JIBIDI_STAGE_ID_PATH: ${{ runner.temp }}/jibidi-stage-id
+
+      - name: Save stage ID
+        uses: actions/upload-artifact@v4
+        with:
+          name: jibidi-stage-id
+          path: ${{ runner.temp }}/jibidi-stage-id
+          if-no-files-found: error

@@ -79,6 +79,7 @@ function fixture(overrides: Record<string, string | Error> = {}, accepted = true
     sleep: async () => {},
     approve(id: string) { calls.push(`approve ${id}`); approved.push(id) },
     async installWorkflow() { calls.push('install workflow') },
+    async stageId(runId) { calls.push(`stage artifact ${runId}`); return 'release-stage' },
     package: async () => ({ name: 'example-package', version }),
   }
   return { calls, prompts, reports, approved, dependencies, answers }
@@ -99,6 +100,20 @@ test('bumps, pushes atomically, follows the exact workflow, then approves only t
   assert.equal(f.reports.includes('stage: Upload'), true)
   assert.equal(f.calls.includes('git push --atomic --force-with-lease=refs/heads/main: --force-with-lease=refs/tags/v1.0.1: origin HEAD:refs/heads/main refs/tags/v1.0.1:refs/tags/v1.0.1'), true)
   assert.equal(f.calls.indexOf('npm stage list example-package --json') > f.calls.indexOf('gh run view 42 --json status,conclusion,url,jobs'), true)
+})
+
+test('does not approve a stage that does not match the workflow artifact', async () => {
+  const f = fixture()
+  f.dependencies.stageId = async () => 'different-stage'
+  await assert.rejects(publish('patch', f.dependencies), /does not match workflow 42/)
+  assert.deepEqual(f.approved, [])
+})
+
+test('does not approve when the workflow artifact is unavailable', async () => {
+  const f = fixture()
+  f.dependencies.stageId = async () => { throw new Error('artifact unavailable') }
+  await assert.rejects(publish('patch', f.dependencies), /artifact unavailable/)
+  assert.deepEqual(f.approved, [])
 })
 
 test('creates the GitHub release only after npm approval succeeds', async () => {
@@ -364,6 +379,7 @@ async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }
     }
     return fakeRun(file, args)
   }
+  f.dependencies.stageId = async () => 'local-release-stage'
   f.dependencies.package = async () => JSON.parse(await readFile(join(checkout, 'package.json'), 'utf8'))
   f.dependencies.installWorkflow = async () => {
     await mkdir(join(checkout, '.github', 'workflows'), { recursive: true })
