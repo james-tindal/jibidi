@@ -417,7 +417,7 @@ async function publishStaged(name: string, version: string, published: Published
       const stageId = selectStage(stages, name, version)
       const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
         'run', 'list', '--workflow', 'publish.yml', '--branch', tag, '--commit', sha,
-        '--event', 'push', '--status', 'success', '--limit', '1000', '--json', 'databaseId,headSha',
+        '--event', 'workflow_dispatch', '--status', 'success', '--limit', '1000', '--json', 'databaseId,headSha',
       ]))
       for (const candidate of runs) {
         if (candidate.headSha !== sha) continue
@@ -431,9 +431,9 @@ async function publishStaged(name: string, version: string, published: Published
       throw new Error(`No workflow at ${short(sha)} identifies staged ${name}@${version} (${stageId}). No approval attempted.`)
     }
   }
-  report(`Waiting for publish.yml at ${tag}`)
-  const id = await workflowRun(run, sleep, tag, sha)
-  let reconciled = published.reconciled
+  const existing = published.reconciled ? await workflowRun(run, tag, sha) : undefined
+  let reconciled = existing !== undefined
+  const id = existing ?? await dispatchWorkflow(run, sleep, report, tag, sha)
   for (;;) {
     const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'status,conclusion,url,jobs']))
     if (workflow.status === 'completed') {
@@ -480,14 +480,20 @@ async function publishStaged(name: string, version: string, published: Published
   await ensureGithubRelease(dependencies, name, version, sha, false)
 }
 
-async function workflowRun(run: Run, sleep: Dependencies['sleep'], tag: string, sha: string): Promise<number> {
+async function workflowRun(run: Run, tag: string, sha: string) {
+  const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
+    'run', 'list', '--workflow', 'publish.yml', '--branch', tag, '--commit', sha,
+    '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,headSha',
+  ]))
+  return runs.find(candidate => candidate.headSha === sha)?.databaseId
+}
+
+async function dispatchWorkflow(run: Run, sleep: Dependencies['sleep'], report: Dependencies['report'], tag: string, sha: string) {
+  report(`Starting publish.yml at ${tag}`)
+  await run('gh', ['workflow', 'run', 'publish.yml', '--ref', tag])
   for (let attempt = 0; attempt < 30; attempt++) {
-    const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
-      'run', 'list', '--workflow', 'publish.yml', '--branch', tag, '--commit', sha,
-      '--event', 'push', '--limit', '20', '--json', 'databaseId,headSha',
-    ]))
-    const match = runs.find(candidate => candidate.headSha === sha)
-    if (match) return match.databaseId
+    const id = await workflowRun(run, tag, sha)
+    if (id !== undefined) return id
     await sleep(2000)
   }
   throw new Error(`No workflow appeared for ${tag} at ${short(sha)} within 60 seconds. The commit and tag are already pushed.`)

@@ -52,7 +52,8 @@ function fixture(overrides: Record<string, string | Error> = {}, accepted = true
     'git commit --allow-empty -m release 1.0.1': '',
     'git tag -a v1.0.1 -m v1.0.1': '',
     [`git push --atomic --force-with-lease=refs/heads/${branch}: --force-with-lease=refs/tags/v1.0.1: origin HEAD:refs/heads/${branch} refs/tags/v1.0.1:refs/tags/v1.0.1`]: '',
-    'gh run list --workflow publish.yml --branch v1.0.1 --commit release-sha --event push --limit 20 --json databaseId,headSha': '[{"databaseId":42,"headSha":"release-sha"}]',
+    'gh workflow run publish.yml --ref v1.0.1': '',
+    'gh run list --workflow publish.yml --branch v1.0.1 --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha': '[{"databaseId":42,"headSha":"release-sha"}]',
     'gh run view 42 --json status,conclusion,url,jobs': JSON.stringify({ status: 'completed', conclusion: 'success', url: 'https://example.test/run/42', jobs: [] }),
     'npm stage list example-package --json': JSON.stringify([
       { id: 'other-stage', packageName: 'example-package', version: '1.0.0', status: 'staged' },
@@ -98,6 +99,7 @@ test('bumps, pushes atomically, follows the exact workflow, then approves only t
   await publish('patch', f.dependencies)
   assert.deepEqual(f.approved, ['release-stage'])
   assert.equal(f.reports.includes('stage: Upload'), true)
+  assert.ok(f.calls.indexOf('gh workflow run publish.yml --ref v1.0.1') > f.calls.findIndex(call => call.startsWith('git push')))
   assert.equal(f.calls.includes('git push --atomic --force-with-lease=refs/heads/main: --force-with-lease=refs/tags/v1.0.1: origin HEAD:refs/heads/main refs/tags/v1.0.1:refs/tags/v1.0.1'), true)
   assert.equal(f.calls.indexOf('npm stage list example-package --json') > f.calls.indexOf('gh run view 42 --json status,conclusion,url,jobs'), true)
 })
@@ -288,14 +290,14 @@ test('does not approve after workflow failure and includes diagnostics', async (
 })
 
 test('times out workflow discovery without approving or pushing again', async () => {
-  const f = fixture({ 'gh run list --workflow publish.yml --branch v1.0.1 --commit release-sha --event push --limit 20 --json databaseId,headSha': '[]' })
+  const f = fixture({ 'gh run list --workflow publish.yml --branch v1.0.1 --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha': '[]' })
   await assert.rejects(publish('patch', f.dependencies), /already pushed/)
   assert.deepEqual(f.approved, [])
   assert.equal(f.calls.filter(call => call.startsWith('git push')).length, 1)
 })
 
 test('a workflow run for another commit of the same tag is never approved', async () => {
-  const f = fixture({ 'gh run list --workflow publish.yml --branch v1.0.1 --commit release-sha --event push --limit 20 --json databaseId,headSha': '[{"databaseId":7,"headSha":"other-sha"}]' })
+  const f = fixture({ 'gh run list --workflow publish.yml --branch v1.0.1 --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha': '[{"databaseId":7,"headSha":"other-sha"}]' })
   await assert.rejects(publish('patch', f.dependencies), /already pushed/)
   assert.deepEqual(f.approved, [])
   assert.equal(f.calls.some(call => call.startsWith('gh run view 7')), false)
@@ -366,7 +368,13 @@ async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }
       releases.add(args[2])
       return 'https://example.test/release'
     }
+    if (file === 'gh' && args[0] === 'workflow') {
+      assert.deepEqual(args, ['workflow', 'run', 'publish.yml', '--ref', `v${(await f.dependencies.package()).version}`])
+      f.calls.push([file, ...args].join(' '))
+      return ''
+    }
     if (file === 'gh' && args[1] === 'list') {
+      assert.equal(args[args.indexOf('--event') + 1], 'workflow_dispatch')
       const pkg = await f.dependencies.package()
       const sha = (await command('git', ['rev-parse', `refs/tags/v${pkg.version}^{commit}`])).trim()
       assert.equal(args[args.indexOf('--commit') + 1], sha)
@@ -686,6 +694,7 @@ test('real Git: an unchanged release commit reruns its failed action after confi
   f.prompts.length = 0
   await publish('current', f.dependencies)
   assert.equal(rerun, true)
+  assert.equal(f.calls.filter(call => call.startsWith('gh workflow run')).length, 1)
   assert.match(f.prompts[0], /Rerun failed publish action 42 for v1.2.4 at /)
   assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), before)
   assert.equal((await f.dependencies.package()).version, '1.2.4')
