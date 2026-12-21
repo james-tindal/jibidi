@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { generatedRelease, isAncestor, localTag, observeRemote, pushAtomically, relocateRelease, relocationPlan, releaseState } from './release-commit.ts'
+import { generatedRelease, isAncestor, observeRemote, pushAtomically, relocateRelease, relocationPlan, releaseState } from './release-commit.ts'
 import type { Run } from './release-commit.ts'
 
 const exec = promisify(execFile)
@@ -82,15 +82,14 @@ test('does not treat a merge that contains a release as a generated release', as
   assert.equal(await generatedRelease(f.run, 'HEAD', '1.2.4'), undefined)
 })
 
-test('lists HEAD and both tags as one candidate when they name the same commit', async t => {
+test('lists HEAD and the origin tag as one candidate when they name the same commit', async t => {
   const f = await sandbox(t)
   const sha = await generateRelease(f.run, f.checkout, '1.2.4')
   await f.run('git', ['push', 'origin', 'main', 'refs/tags/v1.2.4'])
   const state = await releaseState(f.run, 'main', sha, '1.2.4')
   assert.equal(state.candidates.length, 1)
-  assert.deepEqual(state.candidates[0].labels, ['HEAD', 'local tag v1.2.4', 'origin tag v1.2.4'])
+  assert.deepEqual(state.candidates[0].labels, ['HEAD', 'origin tag v1.2.4'])
   assert.equal(state.candidates[0].release?.sha, sha)
-  assert.equal(state.local?.commit, sha)
   assert.equal(state.remote.tag?.commit, sha)
 })
 
@@ -104,7 +103,7 @@ test('reads the commit of an annotated origin tag, not the tag object', async t 
   assert.equal(remote.tag?.object, (await f.run('git', ['rev-parse', 'refs/tags/v1.2.4'])).trim())
 })
 
-test('keeps separate candidates when the local and origin tags name different commits', async t => {
+test('ignores a local tag that disagrees with origin', async t => {
   const f = await sandbox(t)
   const released = await generateRelease(f.run, f.checkout, '1.2.4')
   await f.run('git', ['push', 'origin', 'main', 'refs/tags/v1.2.4'])
@@ -112,7 +111,7 @@ test('keeps separate candidates when the local and origin tags name different co
   await f.run('git', ['tag', '--force', '-a', 'v1.2.4', '-m', 'v1.2.4', moved])
   const state = await releaseState(f.run, 'main', moved, '1.2.4')
   assert.equal(state.candidates.length, 2)
-  assert.deepEqual(state.candidates[0].labels, ['HEAD', 'local tag v1.2.4'])
+  assert.deepEqual(state.candidates[0].labels, ['HEAD'])
   assert.equal(state.candidates[0].release, undefined)
   assert.deepEqual(state.candidates[1].labels, ['origin tag v1.2.4'])
   assert.equal(state.candidates[1].release?.sha, released)
@@ -199,9 +198,12 @@ test('an empty tag lease refuses to replace an existing origin tag', async t => 
   assert.notEqual(next, existing)
 })
 
-test('local tag lookup distinguishes an absent tag from a present one', async t => {
+test('finds an untagged release at the remote branch tip after local work', async t => {
   const f = await sandbox(t)
-  assert.equal(await localTag(f.run, 'v9.9.9'), undefined)
-  const sha = await generateRelease(f.run, f.checkout, '9.9.9')
-  assert.equal((await localTag(f.run, 'v9.9.9'))?.commit, sha)
+  const sha = await generateRelease(f.run, f.checkout, '1.2.4')
+  await f.run('git', ['push', 'origin', 'main'])
+  const head = await commitFile(f.run, 'later.txt')
+  const state = await releaseState(f.run, 'main', head, '1.2.4')
+  assert.equal(state.candidates[1].release?.sha, sha)
+  assert.deepEqual(state.candidates[1].labels, ['origin/main'])
 })

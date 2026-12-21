@@ -2,9 +2,14 @@ name: Publish to npm
 
 on:
   workflow_dispatch:
+    inputs:
+      sha:
+        description: Release commit
+        required: true
+        type: string
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
@@ -12,8 +17,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Verify release commit
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: test "$GITHUB_SHA" = "$RELEASE_SHA"
+
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -32,6 +44,11 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           JIBIDI_STAGE_ID_PATH: ${{ runner.temp }}/jibidi-stage-id
+
+      - name: Tag staged release
+        run: |
+          version=$(git show HEAD:package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).version')
+          git push origin "$GITHUB_SHA:refs/tags/v$version"
 
       - name: Save stage ID
         uses: actions/upload-artifact@v4

@@ -8,8 +8,8 @@ import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { realpathSync } from 'node:fs'
-import { isAncestor, localTag, observeRemote, pushAtomically, relocateRelease, relocationPlan, releaseState } from './release-commit.ts'
-import type { Candidate, RefUpdate, ReleaseCommit, ReleaseState, Run } from './release-commit.ts'
+import { isAncestor, observeRemote, pushAtomically, relocateRelease, relocationPlan, releaseState } from './release-commit.ts'
+import type { Candidate, ReleaseCommit, ReleaseState, Run } from './release-commit.ts'
 
 const exec = promisify(execFile)
 
@@ -32,7 +32,7 @@ type Workflow = {
   jobs: { name: string; steps: { name: string; status: string; conclusion: string | null }[] }[]
 }
 type Published = { sha: string; reconciled: boolean }
-type PendingRelocation = { branch: string; version: string; head: string; sha: string; tagObject: string; localTag?: string; remote: ReleaseState['remote'] }
+type PendingRelocation = { branch: string; version: string; head: string; sha: string; remote: ReleaseState['remote'] }
 
 export const usage = `Usage:
   jibidi publish current|major|minor|patch|<version> [--tag <name>]`
@@ -131,11 +131,11 @@ export async function publish(args: string[], dependencies: Dependencies) {
     }
     await finishRelocation(pending, dependencies)
     if (versions.includes(pending.version)) return finishPublished(current.name, pending.version, dependencies)
-    return publishStaged(current.name, pending.version, { sha: pending.sha, reconciled: true }, dependencies)
+    return publishStaged(current.name, pending.version, pending.branch, { sha: pending.sha, reconciled: true }, dependencies)
   }
   // A published version is never uploaded, retagged, or republished. Only its missing GitHub release is finished.
   if (versions.includes(target)) return finishPublished(current.name, target, dependencies)
-  await git('fetch', 'origin', 'main')
+  await git('fetch', '--no-tags', 'origin', 'main')
   const [behind, ahead] = (await git('rev-list', '--left-right', '--count', 'origin/main...HEAD')).trim().split(/\s+/).map(Number)
   const head = (await git('rev-parse', 'HEAD')).trim()
   if (behind) throw new Error(`HEAD is missing ${behind} commits from origin/main. Reconcile the branches before releasing.`)
@@ -152,12 +152,11 @@ export async function publish(args: string[], dependencies: Dependencies) {
     throw new Error(`Prerelease ${target} requires --tag <name>.\n${usage}`)
   }
   const state = await releaseState(run, branch, head, target)
-  const tagged = state.local !== undefined || state.remote.tag !== undefined
-    || state.candidates.some(candidate => candidate.sha === head && candidate.release)
-  const result = tagged
+  const pendingRelease = state.remote.tag !== undefined || state.candidates.some(candidate => candidate.release)
+  const result = pendingRelease
     ? await reconcile(state, head, target, distTag, dependencies)
     : await fresh({ state, head, current, target, ahead, distTag }, dependencies)
-  await publishStaged(current.name, target, result, dependencies)
+  await publishStaged(current.name, target, branch, result, dependencies)
 }
 
 const pendingPath = async (run: Run) => (await run('git', ['rev-parse', '--path-format=absolute', '--git-path', 'jibidi-pending-relocation.json'])).trim()
@@ -175,33 +174,26 @@ async function finishRelocation(pending: PendingRelocation, dependencies: Depend
   const { run } = dependencies
   const git = (...args: string[]) => run('git', args)
   const remote = await observeRemote(run, pending.branch, `v${pending.version}`)
-  if (remote.branch !== pending.sha || remote.tag?.object !== pending.tagObject) {
+  if (remote.branch !== pending.sha) {
     if (JSON.stringify(remote) !== JSON.stringify(pending.remote)) {
       throw new Error('The remote release does not match the pending relocation. No local refs changed.')
     }
     if ((await git('branch', '--show-current')).trim() !== pending.branch || (await git('rev-parse', 'HEAD')).trim() !== pending.head || (await git('status', '--porcelain')).trim()) {
       throw new Error('The checkout changed before the release push. Nothing pushed.')
     }
-    const local = await localTag(run, `v${pending.version}`)
-    if (local?.object !== pending.localTag) throw new Error('The local release tag changed before the push. Nothing pushed.')
     if (!await dependencies.confirm(`Retry the prepared release push for v${pending.version}?`)) throw new Error('Release cancelled. Nothing changed.')
-    if ((await git('branch', '--show-current')).trim() !== pending.branch || (await git('rev-parse', 'HEAD')).trim() !== pending.head || (await git('status', '--porcelain')).trim() || (await localTag(run, `v${pending.version}`))?.object !== pending.localTag) {
-      throw new Error('The checkout or local release tag changed during confirmation. Nothing pushed.')
+    if ((await git('branch', '--show-current')).trim() !== pending.branch || (await git('rev-parse', 'HEAD')).trim() !== pending.head || (await git('status', '--porcelain')).trim()) {
+      throw new Error('The checkout changed during confirmation. Nothing pushed.')
     }
     await pushAtomically(run, [
       { ref: `refs/heads/${pending.branch}`, source: pending.sha, observed: remote.branch },
-      { ref: `refs/tags/v${pending.version}`, source: pending.tagObject, observed: remote.tag?.object },
     ])
   }
   if ((await git('branch', '--show-current')).trim() !== pending.branch) throw new Error('The pending release belongs to another branch.')
   const head = (await git('rev-parse', 'HEAD')).trim()
   if (head !== pending.head && head !== pending.sha) throw new Error('The local branch changed after the release push. No local refs changed.')
   if ((await git('status', '--porcelain')).trim()) throw new Error('The checkout changed after the release push. No local refs changed.')
-  const tag = `v${pending.version}`
-  const local = await localTag(run, tag)
-  if (local?.object !== pending.localTag && local?.object !== pending.tagObject) throw new Error('The local release tag changed after the push. No local refs changed.')
   if (head === pending.head) await git('update-ref', `refs/heads/${pending.branch}`, pending.sha, pending.head)
-  if (local?.object !== pending.tagObject) await git('update-ref', `refs/tags/${tag}`, pending.tagObject, pending.localTag ?? '0000000000000000000000000000000000000000')
   await rm(await pendingPath(run))
 }
 
@@ -219,11 +211,8 @@ async function reconcile(state: ReleaseState, head: string, target: string, dist
   if (selectable.length === 0) throw new Error(`Tag ${tag} does not identify a generated version-bump commit. Nothing changed.`)
   let source = selectable[0]
   if (state.candidates.length > 1) {
-    const mismatch = state.local && state.remote.tag && state.local.commit !== state.remote.tag.commit
-      ? `\nLocal ${tag} and origin ${tag} point to different commits. Choosing a commit moves the other tag to it.`
-      : ''
     const excluded = state.candidates.filter(candidate => !candidate.release).map(candidate => `\nNot selectable: ${describe(candidate)} is not a generated release.`)
-    const index = await choose(`Several commits match ${tag}. Which commit should be published?${mismatch}${excluded.join('')}`, selectable.map(describe))
+    const index = await choose(`Several commits match ${tag}. Which commit should be published?${excluded.join('')}`, selectable.map(describe))
     if (index === undefined) throw new Error('Release cancelled. Nothing changed.')
     source = selectable[index]
   }
@@ -244,32 +233,26 @@ async function reconcile(state: ReleaseState, head: string, target: string, dist
       throw new Error('Release cancelled. Nothing changed.')
     }
   }
-  const tagOnly = source.sha !== head && relocation === undefined
-  if (tagOnly && (state.remote.branch === undefined || !await isAncestor(run, source.sha, state.remote.branch))) {
+  const existingCommit = source.sha !== head && relocation === undefined
+  if (existingCommit && (state.remote.branch === undefined || !await isAncestor(run, source.sha, state.remote.branch))) {
     throw new Error(`${short(source.sha)} is not on origin/${state.branch}. Publishing it alone would push unrelated commits. Nothing changed.`)
   }
-  if (!tagOnly && relocation === undefined && state.remote.branch !== undefined && !await isAncestor(run, state.remote.branch, head)) {
+  if (!existingCommit && relocation === undefined && state.remote.branch !== undefined && !await isAncestor(run, state.remote.branch, head)) {
     throw new Error(`origin/${state.branch} has commits that HEAD does not contain. Reconcile the branches before releasing. Nothing changed.`)
   }
-  const finalSha = tagOnly ? source.sha : head
+  const finalSha = existingCommit ? source.sha : head
   const finalName = relocation ? 'the new HEAD' : short(finalSha)
   const moves = relocation !== undefined
-  const pushBranch = moves || (!tagOnly && state.remote.branch !== head)
-  const moveLocalTag = !state.local || moves || state.local.commit !== finalSha
-  const remoteTag = state.remote.tag
-  const moveRemoteTag = !remoteTag || moves || remoteTag.commit !== finalSha
+  const pushBranch = moves || (!existingCommit && state.remote.branch !== head)
+  if (state.remote.tag && (moves || state.remote.tag.commit !== finalSha)) {
+    throw new Error(`Origin tag ${tag} already identifies ${short(state.remote.tag.commit)}. Nothing changed.`)
+  }
   const mutations: string[] = []
   if (relocation) mutations.push(`Rewrite local ${state.branch}: move release commit ${short(relocation.sha)} to the top and replay ${replayed} commits with new hashes`)
-  if (moveLocalTag) mutations.push(state.local ? `Move local tag ${tag} from ${short(state.local.commit)} to ${finalName}` : `Create local tag ${tag} at ${finalName}`)
   if (pushBranch) {
     mutations.push(state.remote.branch === undefined
       ? `Create origin/${state.branch} at ${finalName}`
       : `${moves ? 'Force-push' : 'Push'} origin/${state.branch} from ${short(state.remote.branch)} to ${finalName}, guarded by its observed value`)
-  }
-  if (moveRemoteTag) {
-    mutations.push(remoteTag
-      ? `Move origin tag ${tag} from ${short(remoteTag.commit)} to ${finalName}, guarded by its observed value`
-      : `Create origin tag ${tag} at ${finalName}`)
   }
   if (mutations.length > 0 && !await confirm(`Publish ${tag} at ${finalName}? This will:\n${mutations.map(mutation => `- ${mutation}`).join('\n')}`)) {
     throw new Error('Release cancelled. Nothing changed.')
@@ -277,22 +260,17 @@ async function reconcile(state: ReleaseState, head: string, target: string, dist
   if ((await git('rev-parse', 'HEAD')).trim() !== head || (await git('status', '--porcelain')).trim()) {
     throw new Error('The repository changed during confirmation. Nothing rewritten, tagged, or pushed.')
   }
-  let published = finalSha
   if (relocation) {
     if (state.remote.branch && !await isAncestor(run, state.remote.branch, head)) {
       throw new Error(`origin/${state.branch} has commits that HEAD does not contain. Reconcile the branches before releasing. Nothing changed.`)
     }
     return relocateAndPush(state, head, relocation, dependencies)
   }
-  if (moveLocalTag) await git('tag', '--force', '-a', tag, '-m', tag, published)
-  const updates: RefUpdate[] = []
-  if (pushBranch) updates.push({ ref: `refs/heads/${state.branch}`, source: published, observed: state.remote.branch })
-  if (moveRemoteTag) updates.push({ ref: `refs/tags/${tag}`, source: `refs/tags/${tag}`, observed: remoteTag?.object })
-  if (updates.length > 0) {
-    report(`Pushing ${tag}`)
-    await pushAtomically(run, updates)
+  if (pushBranch) {
+    report(`Pushing ${state.branch}`)
+    await pushAtomically(run, [{ ref: `refs/heads/${state.branch}`, source: finalSha, observed: state.remote.branch }])
   }
-  return { sha: published, reconciled: true }
+  return { sha: finalSha, reconciled: true }
 }
 
 async function relocateAndPush(state: ReleaseState, head: string, release: ReleaseCommit, dependencies: Dependencies): Promise<Published> {
@@ -305,33 +283,21 @@ async function relocateAndPush(state: ReleaseState, head: string, release: Relea
     added = true
     const temporaryRun: Run = (file, args) => file === 'git' ? run('git', ['-C', directory, ...args]) : run(file, args)
     const sha = await relocateRelease(temporaryRun, release)
-    const tempTag = `jibidi-prepared-${sha}`
-    await git('tag', '-a', tempTag, '-m', state.tag, sha)
-    try {
-      const tagObject = (await git('rev-parse', `refs/tags/${tempTag}`)).trim()
-      if ((await git('rev-parse', 'HEAD')).trim() !== head || (await git('status', '--porcelain')).trim()) {
-        throw new Error('The repository changed during preparation. Nothing pushed.')
-      }
-      const local = await localTag(run, state.tag)
-      if (local?.object !== state.local?.object) throw new Error('The local release tag changed during preparation. Nothing pushed.')
-      const pending: PendingRelocation = { branch: state.branch, version: release.version, head, sha, tagObject, localTag: state.local?.object, remote: state.remote }
-      await writeFile(await pendingPath(run), JSON.stringify(pending), { flag: 'wx' })
-      report(`Pushing ${state.tag}`)
-      try {
-        await pushAtomically(run, [
-        { ref: `refs/heads/${state.branch}`, source: sha, observed: state.remote.branch },
-          { ref: `refs/tags/${state.tag}`, source: tagObject, observed: state.remote.tag?.object },
-        ])
-      } catch (error) {
-        const remote = await observeRemote(run, state.branch, state.tag)
-        if (JSON.stringify(remote) === JSON.stringify(state.remote)) await rm(await pendingPath(run))
-        throw error
-      }
-      await finishRelocation(pending, dependencies)
-      return { sha, reconciled: true }
-    } finally {
-      await git('tag', '-d', tempTag)
+    if ((await git('rev-parse', 'HEAD')).trim() !== head || (await git('status', '--porcelain')).trim()) {
+      throw new Error('The repository changed during preparation. Nothing pushed.')
     }
+    const pending: PendingRelocation = { branch: state.branch, version: release.version, head, sha, remote: state.remote }
+    await writeFile(await pendingPath(run), JSON.stringify(pending), { flag: 'wx' })
+    report(`Pushing ${state.branch}`)
+    try {
+      await pushAtomically(run, [{ ref: `refs/heads/${state.branch}`, source: sha, observed: state.remote.branch }])
+    } catch (error) {
+      const remote = await observeRemote(run, state.branch, state.tag)
+      if (JSON.stringify(remote) === JSON.stringify(state.remote)) await rm(await pendingPath(run))
+      throw error
+    }
+    await finishRelocation(pending, dependencies)
+    return { sha, reconciled: true }
   } finally {
     if (added) await git('worktree', 'remove', '--force', directory)
     await rm(directory, { recursive: true, force: true })
@@ -376,13 +342,10 @@ async function fresh(
   }
   await git('add', '--update')
   await git('commit', '--allow-empty', '-m', `release ${target}`)
-  const tag = `v${target}`
-  await git('tag', '-a', tag, '-m', tag)
   const sha = (await git('rev-parse', 'HEAD')).trim()
-  report(`Pushing ${tag}`)
+  report(`Pushing ${state.branch}`)
   await pushAtomically(run, [
     { ref: `refs/heads/${state.branch}`, source: 'HEAD', observed: state.remote.branch },
-    { ref: `refs/tags/${tag}`, source: `refs/tags/${tag}` },
   ])
   return { sha, reconciled: false }
 }
@@ -391,12 +354,8 @@ async function finishPublished(name: string, version: string, dependencies: Depe
   const { run } = dependencies
   const tag = `v${version}`
   const remote = await observeRemote(run, undefined, tag)
-  const local = await localTag(run, tag)
   if (!remote.tag) {
     throw new Error(`${name}@${version} is already published on npm, but ${tag} is not on origin. Published versions are not tagged or retagged. Nothing changed.`)
-  }
-  if (local && local.commit !== remote.tag.commit) {
-    throw new Error(`${name}@${version} is already published on npm, but local ${tag} and origin ${tag} point to different commits. Published versions are not retagged. Nothing changed.`)
   }
   const sha = remote.tag.commit
   const pkg: Package = JSON.parse(await run('git', ['show', `${sha}:package.json`]))
@@ -406,7 +365,7 @@ async function finishPublished(name: string, version: string, dependencies: Depe
   await ensureGithubRelease(dependencies, name, version, sha, true)
 }
 
-async function publishStaged(name: string, version: string, published: Published, dependencies: Dependencies) {
+async function publishStaged(name: string, version: string, branch: string, published: Published, dependencies: Dependencies) {
   const { run, report, sleep, approve } = dependencies
   const tag = `v${version}`
   const { sha } = published
@@ -416,7 +375,7 @@ async function publishStaged(name: string, version: string, published: Published
     if (stages.some(stage => stage !== null && typeof stage === 'object' && stage.packageName === name && stage.version === version)) {
       const stageId = selectStage(stages, name, version)
       const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
-        'run', 'list', '--workflow', 'publish.yml', '--branch', tag, '--commit', sha,
+        'run', 'list', '--workflow', 'publish.yml', '--branch', branch, '--commit', sha,
         '--event', 'workflow_dispatch', '--status', 'success', '--limit', '1000', '--json', 'databaseId,headSha',
       ]))
       for (const candidate of runs) {
@@ -431,9 +390,9 @@ async function publishStaged(name: string, version: string, published: Published
       throw new Error(`No workflow at ${short(sha)} identifies staged ${name}@${version} (${stageId}). No approval attempted.`)
     }
   }
-  const existing = published.reconciled ? await workflowRun(run, tag, sha) : undefined
+  const existing = published.reconciled ? await workflowRun(run, branch, sha) : undefined
   let reconciled = existing !== undefined
-  const id = existing ?? await dispatchWorkflow(run, sleep, report, tag, sha)
+  const id = existing ?? await dispatchWorkflow(run, sleep, report, branch, sha)
   for (;;) {
     const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'status,conclusion,url,jobs']))
     if (workflow.status === 'completed') {
@@ -480,23 +439,23 @@ async function publishStaged(name: string, version: string, published: Published
   await ensureGithubRelease(dependencies, name, version, sha, false)
 }
 
-async function workflowRun(run: Run, tag: string, sha: string) {
+async function workflowRun(run: Run, branch: string, sha: string) {
   const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
-    'run', 'list', '--workflow', 'publish.yml', '--branch', tag, '--commit', sha,
+    'run', 'list', '--workflow', 'publish.yml', '--branch', branch, '--commit', sha,
     '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,headSha',
   ]))
   return runs.find(candidate => candidate.headSha === sha)?.databaseId
 }
 
-async function dispatchWorkflow(run: Run, sleep: Dependencies['sleep'], report: Dependencies['report'], tag: string, sha: string) {
-  report(`Starting publish.yml at ${tag}`)
-  await run('gh', ['workflow', 'run', 'publish.yml', '--ref', tag])
+async function dispatchWorkflow(run: Run, sleep: Dependencies['sleep'], report: Dependencies['report'], branch: string, sha: string) {
+  report(`Starting publish.yml at ${short(sha)}`)
+  await run('gh', ['workflow', 'run', 'publish.yml', '--ref', branch, '-f', `sha=${sha}`])
   for (let attempt = 0; attempt < 30; attempt++) {
-    const id = await workflowRun(run, tag, sha)
+    const id = await workflowRun(run, branch, sha)
     if (id !== undefined) return id
     await sleep(2000)
   }
-  throw new Error(`No workflow appeared for ${tag} at ${short(sha)} within 60 seconds. The commit and tag are already pushed.`)
+  throw new Error(`No workflow appeared for ${branch} at ${short(sha)} within 60 seconds. The commit is already pushed.`)
 }
 
 async function githubReleaseUrl(run: Run, tag: string): Promise<string | undefined> {

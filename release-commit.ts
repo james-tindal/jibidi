@@ -5,7 +5,7 @@ export type ReleaseCommit = { sha: string; parent: string; version: string }
 export type TagRef = { object: string; commit: string }
 export type RemoteRefs = { branch?: string; tag?: TagRef }
 export type Candidate = { sha: string; labels: string[]; release?: ReleaseCommit }
-export type ReleaseState = { branch: string; tag: string; local?: TagRef; remote: RemoteRefs; candidates: Candidate[] }
+export type ReleaseState = { branch: string; tag: string; remote: RemoteRefs; candidates: Candidate[] }
 export type RefUpdate = { ref: string; source: string; observed?: string }
 
 const releaseFiles = ['package.json', 'package-lock.json', 'npm-shrinkwrap.json']
@@ -72,14 +72,6 @@ export async function generatedRelease(run: Run, commit: string, version: string
   return { sha, parent: parents, version }
 }
 
-export async function localTag(run: Run, tag: string): Promise<TagRef | undefined> {
-  if (!(await run('git', ['tag', '--list', tag])).trim()) return undefined
-  return {
-    object: (await run('git', ['rev-parse', `refs/tags/${tag}`])).trim(),
-    commit: (await run('git', ['rev-parse', `refs/tags/${tag}^{commit}`])).trim(),
-  }
-}
-
 // Reads origin's refs without trusting local remote-tracking refs. Fetches any observed commit that is missing locally.
 export async function observeRemote(run: Run, branch: string | undefined, tag: string): Promise<RemoteRefs> {
   const tagRef = `refs/tags/${tag}`
@@ -97,10 +89,10 @@ export async function observeRemote(run: Run, branch: string | undefined, tag: s
     tag: object === undefined ? undefined : { object, commit: refs.get(peeledRef) ?? object },
   }
   if (branchRef !== undefined && remote.branch !== undefined && !await hasCommit(run, remote.branch)) {
-    await run('git', ['fetch', 'origin', branchRef])
+    await run('git', ['fetch', '--no-tags', 'origin', branchRef])
   }
   if (remote.tag && !await hasCommit(run, remote.tag.commit)) {
-    await run('git', ['fetch', 'origin', tagRef])
+    await run('git', ['fetch', '--no-tags', 'origin', tagRef])
   }
   return remote
 }
@@ -108,10 +100,8 @@ export async function observeRemote(run: Run, branch: string | undefined, tag: s
 export async function releaseState(run: Run, branch: string, head: string, version: string): Promise<ReleaseState> {
   const tag = `v${version}`
   const remote = await observeRemote(run, branch, tag)
-  const local = await localTag(run, tag)
   const entries = [
     { sha: head, label: 'HEAD' },
-    ...(local ? [{ sha: local.commit, label: `local tag ${tag}` }] : []),
     ...(remote.tag ? [{ sha: remote.tag.commit, label: `origin tag ${tag}` }] : []),
   ]
   const candidates = new Map<string, Candidate>()
@@ -123,7 +113,11 @@ export async function releaseState(run: Run, branch: string, head: string, versi
   for (const candidate of candidates.values()) {
     candidate.release = await generatedRelease(run, candidate.sha, version)
   }
-  return { branch, tag, local, remote, candidates: [...candidates.values()] }
+  if (!remote.tag && remote.branch && remote.branch !== head) {
+    const release = await generatedRelease(run, remote.branch, version)
+    if (release) candidates.set(remote.branch, { sha: remote.branch, labels: [`origin/${branch}`], release })
+  }
+  return { branch, tag, remote, candidates: [...candidates.values()] }
 }
 
 // Returns the number of commits that would be replayed above the release commit. Throws before any mutation when unsupported.
