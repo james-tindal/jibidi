@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -1031,11 +1031,21 @@ test('real Git: failed staging leaves the pushed release untagged', async t => {
 
 test('packed npm bin runs through its installed symlink and uses the caller repository', async t => {
   const f = await localRelease(t)
-  const source = fileURLToPath(new URL('.', import.meta.url))
-  const pkg = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'))
-  await exec('npm', ['pack', '--pack-destination', f.root], { cwd: source })
+  const root = fileURLToPath(new URL('.', import.meta.url))
+  const source = join(f.root, 'source')
+  const excluded = new Set(['.git', 'dist', 'node_modules'].map(name => join(root, name)))
+  await cp(root, source, { recursive: true, filter: path => !excluded.has(path) })
+  await symlink(join(root, 'node_modules'), join(source, 'node_modules'), 'junction')
+  const { stdout } = await exec('npm', ['pack', '--offline', '--json', '--pack-destination', f.root], { cwd: source })
+  const [packed] = JSON.parse(stdout)
+  assert.deepEqual(packed.files.map((file: { path: string }) => file.path).sort(), [
+    'README.md', 'dist/publish.js', 'dist/publish.yml', 'dist/release-commit.js', 'dist/stage.js', 'package.json',
+  ])
+  const tarball = join(f.root, packed.filename)
   const consumer = join(f.root, 'consumer')
-  await exec('npm', ['install', '--prefix', consumer, '--ignore-scripts', '--offline', '--no-audit', '--no-fund', join(f.root, `${pkg.name}-${pkg.version}.tgz`)])
+  await exec('npm', ['install', '--prefix', consumer, '--ignore-scripts', '--offline', '--no-audit', '--no-fund', tarball])
+  await exec(process.execPath, ['--input-type=module', '-e', "import 'jibidi/dist/stage.js'"], { cwd: consumer })
+  await exec('npm', ['publish', '--dry-run', '--offline', tarball], { cwd: consumer })
   const bin = join(consumer, 'node_modules', '.bin', 'jibidi')
   for (const args of [[], ['-h'], ['--help']]) {
     const help = await exec(bin, args, { cwd: consumer })
