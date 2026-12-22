@@ -32,17 +32,18 @@ Use `current` for a first release if `package.json` already has the version you 
 ## What happens when you confirm
 
 1. jibidi fills in missing repository metadata from `origin`, updates the version, commits it as `v<version>` and pushes the current branch. Review any prompts about including local commits before confirming.
-2. **New package only:** jibidi asks before staging the package from your machine using your npm login. npm creates a publicly visible `0.0.0-stage` placeholder. The staged code isn't public. **Do not approve this temporary stage.**
-3. If needed, jibidi asks to grant this repository's `publish.yml` permission to stage packages via [trusted publishing](https://docs.npmjs.com/trusted-publishers/). It doesn't request direct publishing permission. For a new package, complete npm's prompt to **reject** the temporary stage so CI can stage the same version with provenance.
+2. **New package only:** jibidi asks to register the name using your npm login. It stages `0.0.0-bootstrap` from a temporary directory containing only a `package.json` with the name and version. npm creates a public `0.0.0-stage` placeholder. **Leave the bootstrap pending.** Your release is built and staged by GitHub Actions, not your machine.
+3. If needed, jibidi asks to grant this repository's `publish.yml` permission to stage packages via [trusted publishing](https://docs.npmjs.com/trusted-publishers/). It doesn't request direct publishing permission.
 4. jibidi checks for conflicting stages locally and dispatches GitHub Actions. The workflow packs the package, stages it with public access and provenance, saves the stage ID as a workflow artifact, then pushes the Git tag.
 5. jibidi checks that the stage ID on npm matches the workflow artifact for the release commit. Complete the local npm 2FA prompt to publish the package.
-6. jibidi creates the GitHub release.
+6. **New package only:** once npm lists the published release, jibidi asks npm to reject only the recorded `0.0.0-bootstrap` stage. Complete the separate 2FA prompt for this cleanup.
+7. jibidi creates the GitHub release.
 
 ## Resume an interrupted release
 
 If the release version is already in `package.json`, run `npx jibidi current` rather than bumping again. For a prerelease, repeat the original tag, for example `npx jibidi current --tag beta`.
 
-- **First release interrupted:** Retry from the same checkout. jibidi records the temporary stage ID in local Git configuration (`jibidi.bootstrap`) and checks npm before rejecting it. If the upload succeeded but the ID wasn't saved, run `npm stage list <package> --json` and `npm stage view <id>`. Only if you can verify it was the temporary local upload, run `npm stage reject <id>`, then retry. Never approve the local upload in place of the CI release.
+- **First release interrupted:** Run `npx jibidi current` from the same checkout. jibidi keeps the bootstrap ID in local Git configuration (`jibidi.bootstrap`) until cleanup succeeds. If npm hasn't listed the release yet, wait and retry. If the release is already published, jibidi can finish cleanup without uploading or approving it again. Never approve the bootstrap or reject it before the real release is published. If the bootstrap upload succeeded but the ID wasn't saved, inspect `npm stage list <package> --json` and `npm stage view <id>` and reject the verified bootstrap manually only after publication.
 - **Workflow failed:** Read the failed step's log in GitHub Actions and resolve the cause. If staging succeeded but the tag push failed, jibidi can retry just the tag job after verifying the stage ID.
 - **Approval interrupted:** Retry with `current` to resume a verified stage. If jibidi can't match the stage to the release commit, it stops without approving. Check the workflow artifact and `npm stage list <package> --json` before proceeding.
 - **Stage rejected:** If the stage is gone and the version is unpublished, retry with `current` to stage it again.

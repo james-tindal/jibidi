@@ -184,30 +184,45 @@ test('a published version never gets a new upload, tag, or push', async () => {
   }
 })
 
-test('real Git: first release resumes after interrupted rejection without repeating staging or trust', async t => {
+test('real Git: keep the bootstrap until npm confirms the CI release and resume interrupted cleanup', async t => {
   const f = await localRelease(t)
   await f.command('npm', ['pkg', 'delete', 'repository'])
   await f.command('git', ['commit', '-am', 'remove repository metadata'])
   const run = f.dependencies.run
   let created = false
   let trusted = false
+  let published = false
+  let verified = false
   let rejected = false
   let attempts = 0
+  let dispatches = 0
   f.dependencies.run = async (file, args) => {
-    if (file === 'npm' && args[0] === 'view' && !created) {
-      throw Object.assign(new Error('package not found'), { stdout: '{"error":{"code":"E404"}}' })
+    if (file === 'npm' && args[0] === 'view') {
+      if (!created) throw Object.assign(new Error('package not found'), { stdout: '{"error":{"code":"E404"}}' })
+      if (published) {
+        verified = true
+        return '["1.2.4"]'
+      }
+      return '["0.0.0-stage"]'
     }
     if (file === 'npm' && args[0] === 'stage' && args[1] === 'publish') {
       assert.equal(created, false)
-      assert.deepEqual(args.slice(2), ['.', '--access', 'public', '--provenance=false', '--json'])
+      const preview = JSON.parse(await f.command(process.env.npm_execpath ?? 'npm', [...args, '--offline', '--dry-run']))['example-package']
+      assert.equal(preview.version, '0.0.0-bootstrap')
+      assert.deepEqual(preview.files.map((file: { path: string }) => file.path), ['package.json'])
       created = true
       return JSON.stringify({ 'example-package': { stageId: 'temporary' } })
     }
-    if (file === 'npm' && args[0] === 'stage' && !rejected) {
-      return JSON.stringify([{ id: 'temporary', packageName: 'example-package', version: '1.2.4', status: 'staged' }])
+    if (file === 'npm' && args[0] === 'stage' && args[1] === 'list') {
+      const entries = published ? [] : JSON.parse(await run(file, args))
+      if (!rejected) entries.push({ id: 'temporary', packageName: 'example-package', version: '0.0.0-bootstrap', status: 'staged' })
+      return JSON.stringify(entries)
     }
     if (file === 'npm' && args[0] === 'trust' && !trusted) return ''
-    if (file === 'gh' && args[0] === 'workflow') assert.ok(rejected)
+    if (file === 'gh' && args[0] === 'workflow') {
+      assert.ok(trusted && !rejected)
+      dispatches++
+    }
     return run(file, args)
   }
   f.dependencies.interactiveNpm = args => {
@@ -217,16 +232,22 @@ test('real Git: first release resumes after interrupted rejection without repeat
       trusted = true
       return
     }
-    assert.ok(trusted)
+    assert.ok(verified)
+    assert.deepEqual(f.approved, ['local-release-stage'])
     assert.deepEqual(args, ['stage', 'reject', 'temporary'])
     if (++attempts === 1) throw new Error('2FA interrupted')
     rejected = true
   }
-  await assert.rejects(publish('patch', f.dependencies), /2FA interrupted/)
-  assert.deepEqual(f.approved, [])
+  await assert.rejects(publish('patch', f.dependencies), /not confirmed publication/)
+  assert.equal(attempts, 0)
+  assert.deepEqual(f.approved, ['local-release-stage'])
   assert.deepEqual((await f.dependencies.package()).repository, { type: 'git', url: 'git+https://github.com/owner/project.git' })
   const sha = await f.command('git', ['rev-parse', 'HEAD'])
+  published = true
+  await assert.rejects(publish('current', f.dependencies), /2FA interrupted/)
   await publish('current', f.dependencies)
+  assert.ok(rejected)
+  assert.equal(dispatches, 1)
   assert.equal(await f.command('git', ['rev-parse', 'HEAD']), sha)
   assert.deepEqual(f.approved, ['local-release-stage'])
   assert.equal(await f.command('git', ['config', '--local', '--default', '', '--get', 'jibidi.bootstrap']), '\n')

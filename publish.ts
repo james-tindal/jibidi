@@ -369,6 +369,7 @@ async function finishPublished(name: string, version: string, dependencies: Depe
   if (pkg.version !== version) {
     throw new Error(`${tag} points to ${short(sha)}, whose package.json version is ${pkg.version}, not ${version}. Nothing changed.`)
   }
+  await cleanupBootstrap(name, version, dependencies)
   await ensureGithubRelease(dependencies, name, version, sha, true)
 }
 
@@ -402,41 +403,57 @@ async function listStages(run: Run, name: string) {
   return stages.filter(stage => stage.packageName === name)
 }
 
-async function prepareStages(name: string, version: string, sha: string, missing: boolean, dependencies: Dependencies) {
-  const { run, confirm, interactiveNpm, report } = dependencies
-  const git = (...args: string[]) => run('git', args)
-  const saved = (await git('config', '--local', '--default', '', '--get', 'jibidi.bootstrap')).trim()
-  let bootstrap = saved && JSON.parse(saved)
+const bootstrapVersion = '0.0.0-bootstrap'
+
+async function savedBootstrap(run: Run): Promise<{ name: string; version: string; id: string } | undefined> {
+  const saved = (await run('git', ['config', '--local', '--default', '', '--get', 'jibidi.bootstrap'])).trim()
+  return saved ? JSON.parse(saved) : undefined
+}
+
+async function cleanupBootstrap(name: string, version: string, dependencies: Dependencies) {
+  const { run, interactiveNpm, report } = dependencies
+  const bootstrap = await savedBootstrap(run)
+  if (!bootstrap || bootstrap.name !== name || bootstrap.version !== version) return
+  if (!(await publishedVersions(run, name)).includes(version)) {
+    throw new Error(`npm has not confirmed publication of ${name}@${version}. Bootstrap left intact. Retry with jibidi ${version}.`)
+  }
+  const stage = (await listStages(run, name)).find(entry => entry.id === bootstrap.id)
+  if (stage) {
+    if (stage.version !== bootstrapVersion) throw new Error(`Unexpected version for bootstrap stage ${bootstrap.id}. Nothing rejected.`)
+    report(`${name}@${version} is published. Rejecting only ${bootstrapVersion} (${bootstrap.id}). Complete npm's 2FA prompt.`)
+    interactiveNpm(['stage', 'reject', bootstrap.id])
+    if ((await listStages(run, name)).some(entry => entry.id === bootstrap.id)) {
+      throw new Error(`Bootstrap stage ${bootstrap.id} is still present. Retry cleanup with jibidi ${version}.`)
+    }
+  }
+  await run('git', ['config', '--local', '--unset', 'jibidi.bootstrap'])
+}
+
+async function prepareStages(name: string, version: string, missing: boolean, dependencies: Dependencies) {
+  const { run, confirm, report } = dependencies
+  const bootstrap = await savedBootstrap(run)
   if (bootstrap && (bootstrap.name !== name || bootstrap.version !== version)) {
     throw new Error(`Finish bootstrapping ${bootstrap.name}@${bootstrap.version} before releasing ${name}@${version}.`)
   }
   if (missing && !bootstrap) {
-    if ((await git('rev-parse', 'HEAD')).trim() !== sha) throw new Error(`Check out release commit ${sha} before staging a new package.`)
-    if (!await confirm(`Create ${name} on npm with a public 0.0.0-stage placeholder? The temporary local stage will be rejected before CI stages ${version} with provenance.`)) {
+    if (version === bootstrapVersion) throw new Error(`${bootstrapVersion} is reserved for registering new packages.`)
+    if (!await confirm(`Register ${name} on npm with a public 0.0.0-stage placeholder? Only ${bootstrapVersion} will be staged locally. GitHub Actions will stage ${version} with provenance.`)) {
       throw new Error('Release cancelled.')
     }
-    const result = JSON.parse(await run('npm', ['stage', 'publish', '.', '--access', 'public', '--provenance=false', '--json']))
-    const id = (result[name] ?? result).stageId
-    if (typeof id !== 'string' || !id.trim()) throw new Error(`Missing bootstrap stage ID. Inspect npm stage list ${name} before retrying.`)
-    bootstrap = { name, version, id }
-    report(`Temporary npm stage: ${id}. Do not approve it.`)
-    await git('config', '--local', 'jibidi.bootstrap', JSON.stringify(bootstrap))
-  }
-  let stages = await listStages(run, name)
-  if (bootstrap) {
-    await ensureTrust(name, dependencies)
-    if (stages.some(stage => stage.id === bootstrap.id && stage.version === version)) {
-      report(`Rejecting temporary stage ${bootstrap.id}. Complete npm's 2FA prompt.`)
-      interactiveNpm(['stage', 'reject', bootstrap.id])
-      stages = await listStages(run, name)
-      if (stages.some(stage => stage.id === bootstrap.id)) throw new Error(`Temporary stage ${bootstrap.id} is still present. Retry before publishing.`)
-    } else if (missing) {
-      throw new Error(`Cannot verify temporary stage ${bootstrap.id}. Check npm stage list ${name} before retrying.`)
+    const directory = await mkdtemp(join(tmpdir(), 'jibidi-bootstrap-'))
+    try {
+      await writeFile(join(directory, 'package.json'), JSON.stringify({ name, version: bootstrapVersion }))
+      const result = JSON.parse(await run('npm', ['stage', 'publish', directory, '--tag', 'bootstrap', '--access', 'public', '--ignore-scripts', '--provenance=false', '--json']))
+      const id = (result[name] ?? result).stageId
+      if (typeof id !== 'string' || !id.trim()) throw new Error(`Missing bootstrap stage ID. Inspect npm stage list ${name} before retrying.`)
+      report(`Temporary npm stage: ${id}. Do not approve it.`)
+      await run('git', ['config', '--local', 'jibidi.bootstrap', JSON.stringify({ name, version, id })])
+    } finally {
+      await rm(directory, { recursive: true, force: true })
     }
-    await git('config', '--local', '--unset', 'jibidi.bootstrap')
   }
-  const matches = stages.filter(stage => stage.version === version)
-  if (!bootstrap && !matches.length) await ensureTrust(name, dependencies)
+  const matches = (await listStages(run, name)).filter(stage => stage.version === version)
+  if (!matches.length) await ensureTrust(name, dependencies)
   return matches
 }
 
@@ -448,7 +465,7 @@ async function publishStaged(name: string, version: string, branch: string, publ
   let id = previous[0]
   const prior = id === undefined ? undefined : await waitForWorkflow(id, dependencies)
   let retryTag = false
-  const existing = await prepareStages(name, version, sha, missing, dependencies)
+  const existing = await prepareStages(name, version, missing, dependencies)
   if (existing.length) {
     if (!published.reconciled) throw new Error(`${name}@${version} is already staged. No upload attempted.`)
     {
@@ -462,6 +479,7 @@ async function publishStaged(name: string, version: string, branch: string, publ
         if ((await dependencies.stageId(candidate.databaseId)).trim() !== stageId) continue
         report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
         approve(stageId)
+        await cleanupBootstrap(name, version, dependencies)
         report(`Published ${name}@${version}`)
         await ensureGithubRelease(dependencies, name, version, sha, false)
         return
@@ -505,6 +523,7 @@ async function publishStaged(name: string, version: string, branch: string, publ
   }
   report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
   approve(stageId)
+  await cleanupBootstrap(name, version, dependencies)
   report(`Published ${name}@${version}`)
   await ensureGithubRelease(dependencies, name, version, sha, false)
 }
