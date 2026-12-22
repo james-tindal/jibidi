@@ -369,6 +369,9 @@ async function publishStaged(name: string, version: string, branch: string, publ
   const { run, report, sleep, approve } = dependencies
   const tag = `v${version}`
   const { sha } = published
+  const previous = published.reconciled ? await workflowRuns(run, branch, sha) : []
+  let id = previous[0]
+  const prior = id === undefined ? undefined : await waitForWorkflow(id, dependencies)
   if (published.reconciled) {
     const stages: unknown = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
     if (!Array.isArray(stages)) throw new Error('npm stage list did not return an array.')
@@ -390,41 +393,29 @@ async function publishStaged(name: string, version: string, branch: string, publ
       throw new Error(`No workflow at ${short(sha)} identifies staged ${name}@${version} (${stageId}). No approval attempted.`)
     }
   }
-  const existing = published.reconciled ? await workflowRun(run, branch, sha) : undefined
-  let reconciled = existing !== undefined
-  const id = existing ?? await dispatchWorkflow(run, sleep, report, branch, sha)
-  for (;;) {
-    const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'status,conclusion,url,jobs']))
-    if (workflow.status === 'completed') {
-      report(`${workflow.conclusion}: ${workflow.url}`)
-      if (workflow.conclusion === 'success') break
-      if (!reconciled) {
-        const logs = await run('gh', ['run', 'view', String(id), '--log-failed'])
-        throw new Error(`Staging workflow did not succeed. No approval attempted.\n${logs}`)
-      }
-      if (!await dependencies.confirm(`Rerun failed publish action ${id} for ${tag} at ${short(sha)}?`)) {
-        throw new Error('Release cancelled. Nothing changed.')
-      }
-      const previousAttempt = Number((await run('gh', ['api', `repos/{owner}/{repo}/actions/runs/${id}`, '--jq', '.run_attempt'])).trim())
-      await run('gh', ['run', 'rerun', String(id)])
-      let started = false
-      for (let attempt = 0; attempt < 30; attempt++) {
-        const nextAttempt = Number((await run('gh', ['api', `repos/{owner}/{repo}/actions/runs/${id}`, '--jq', '.run_attempt'])).trim())
-        if (nextAttempt > previousAttempt) {
-          started = true
-          break
-        }
-        await sleep(2000)
-      }
-      if (!started) throw new Error(`The rerun of ${id} did not start within 60 seconds. Check ${workflow.url}.`)
-      reconciled = false
-      continue
+  if (!prior || prior.conclusion === 'success') {
+    id = await dispatchWorkflow(run, sleep, report, branch, sha, previous)
+  } else {
+    if (!await dependencies.confirm(`Rerun failed publish action ${id} for ${tag} at ${short(sha)}?`)) {
+      throw new Error('Release cancelled. Nothing changed.')
     }
-    const active = workflow.jobs.flatMap(job => job.steps
-      .filter(step => step.status === 'in_progress')
-      .map(step => `${job.name}: ${step.name}`))
-    report(active.join(' | ') || workflow.status)
-    await sleep(3000)
+    const previousAttempt = Number((await run('gh', ['api', `repos/{owner}/{repo}/actions/runs/${id}`, '--jq', '.run_attempt'])).trim())
+    await run('gh', ['run', 'rerun', String(id)])
+    let started = false
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const nextAttempt = Number((await run('gh', ['api', `repos/{owner}/{repo}/actions/runs/${id}`, '--jq', '.run_attempt'])).trim())
+      if (nextAttempt > previousAttempt) {
+        started = true
+        break
+      }
+      await sleep(2000)
+    }
+    if (!started) throw new Error(`The rerun of ${id} did not start within 60 seconds. Check ${prior.url}.`)
+  }
+  const workflow = await waitForWorkflow(id, dependencies)
+  if (workflow.conclusion !== 'success') {
+    const logs = await run('gh', ['run', 'view', String(id), '--log-failed'])
+    throw new Error(`Staging workflow did not succeed. No approval attempted.\n${logs}`)
   }
   report(`Looking up staged ${name}@${version}`)
   const stages = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
@@ -439,19 +430,34 @@ async function publishStaged(name: string, version: string, branch: string, publ
   await ensureGithubRelease(dependencies, name, version, sha, false)
 }
 
-async function workflowRun(run: Run, branch: string, sha: string) {
+async function waitForWorkflow(id: number, { run, report, sleep }: Dependencies) {
+  for (;;) {
+    const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'status,conclusion,url,jobs']))
+    if (workflow.status === 'completed') {
+      report(`${workflow.conclusion}: ${workflow.url}`)
+      return workflow
+    }
+    const active = workflow.jobs.flatMap(job => job.steps
+      .filter(step => step.status === 'in_progress')
+      .map(step => `${job.name}: ${step.name}`))
+    report(active.join(' | ') || workflow.status)
+    await sleep(3000)
+  }
+}
+
+async function workflowRuns(run: Run, branch: string, sha: string) {
   const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
     'run', 'list', '--workflow', 'publish.yml', '--branch', branch, '--commit', sha,
     '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,headSha',
   ]))
-  return runs.find(candidate => candidate.headSha === sha)?.databaseId
+  return runs.filter(candidate => candidate.headSha === sha).map(candidate => candidate.databaseId)
 }
 
-async function dispatchWorkflow(run: Run, sleep: Dependencies['sleep'], report: Dependencies['report'], branch: string, sha: string) {
+async function dispatchWorkflow(run: Run, sleep: Dependencies['sleep'], report: Dependencies['report'], branch: string, sha: string, previous: number[]) {
   report(`Starting publish.yml at ${short(sha)}`)
   await run('gh', ['workflow', 'run', 'publish.yml', '--ref', branch, '-f', `sha=${sha}`])
   for (let attempt = 0; attempt < 30; attempt++) {
-    const id = await workflowRun(run, branch, sha)
+    const id = (await workflowRuns(run, branch, sha)).find(candidate => !previous.includes(candidate))
     if (id !== undefined) return id
     await sleep(2000)
   }

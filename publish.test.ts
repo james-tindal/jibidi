@@ -718,6 +718,67 @@ test('real Git: an unchanged release commit reruns its failed action after confi
   assert.equal((await f.dependencies.package()).version, '1.2.4')
 })
 
+test('real Git: retry checks npm once after the matching workflow finishes', async t => {
+  const f = await localRelease(t)
+  await publish('patch', f.dependencies)
+  f.approved.length = 0
+  const run = f.dependencies.run
+  let polls = 0
+  let lookups = 0
+  f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'stage') {
+      assert.equal(polls, 2)
+      lookups++
+    }
+    if (file === 'gh' && args[0] === 'run' && args[1] === 'view' && ++polls === 1) {
+      return JSON.stringify({ status: 'in_progress', jobs: [] })
+    }
+    if (file === 'gh' && args[0] === 'workflow') assert.fail('Existing run already staged the package')
+    return run(file, args)
+  }
+  await publish('current', f.dependencies)
+  assert.equal(lookups, 1)
+  assert.deepEqual(f.approved, ['local-release-stage'])
+})
+
+test('real Git: after rejection, dispatches once and waits for a new run before approval', async t => {
+  const f = await localRelease(t)
+  await publish('patch', f.dependencies)
+  const sha = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
+  const run = f.dependencies.run
+  f.approved.length = 0
+  let dispatches = 0
+  let polls = 0
+  let staged = false
+  f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'stage') {
+      return JSON.stringify(staged ? [{ packageName: 'example-package', version: '1.2.4', status: 'staged', id: 'replacement' }] : [])
+    }
+    if (file === 'gh' && args[0] === 'workflow') {
+      assert.deepEqual(args, ['workflow', 'run', 'publish.yml', '--ref', 'main', '-f', `sha=${sha}`])
+      dispatches++
+      return ''
+    }
+    if (file === 'gh' && args[0] === 'run' && args[1] === 'list') {
+      const ids = dispatches && ++polls > 1 ? [43, 42, 41] : [42, 41]
+      return JSON.stringify(ids.map(databaseId => ({ databaseId, headSha: sha })))
+    }
+    if (file === 'gh' && args[0] === 'run' && args[1] === 'view') {
+      assert.equal(args[2], dispatches ? '43' : '42')
+      staged = args[2] === '43'
+      return JSON.stringify({ status: 'completed', conclusion: 'success', url: 'run-url', jobs: [] })
+    }
+    return run(file, args)
+  }
+  f.dependencies.stageId = async id => {
+    assert.equal(id, 43)
+    return 'replacement'
+  }
+  await publish('current', f.dependencies)
+  assert.equal(dispatches, 1)
+  assert.deepEqual(f.approved, ['replacement'])
+})
+
 test('real Git: resumes an existing stage from its matching workflow artifact', async t => {
   const f = await localRelease(t)
   await publish('patch', f.dependencies)
