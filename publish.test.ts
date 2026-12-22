@@ -1037,8 +1037,14 @@ test('packed npm bin runs through its installed symlink and uses the caller repo
   const consumer = join(f.root, 'consumer')
   await exec('npm', ['install', '--prefix', consumer, '--ignore-scripts', '--offline', '--no-audit', '--no-fund', join(f.root, `${pkg.name}-${pkg.version}.tgz`)])
   const bin = join(consumer, 'node_modules', '.bin', 'jibidi')
-  const help = await exec(bin, ['--help'], { cwd: consumer })
-  assert.equal(help.stdout.trim(), usage)
+  for (const args of [[], ['-h'], ['--help']]) {
+    const help = await exec(bin, args, { cwd: consumer })
+    assert.equal(help.stdout.trim(), usage)
+    assert.equal(help.stderr, '')
+  }
+  for (const args of [['bad'], ['patch', '--tag'], ['--help', 'patch']]) {
+    await assert.rejects(exec(bin, args, { cwd: consumer }), { code: 1, stderr: new RegExp('Usage:') })
+  }
   const nested = join(f.checkout, 'nested')
   await mkdir(nested)
   await writeFile(join(f.checkout, 'uncommitted.txt'), 'work in progress\n')

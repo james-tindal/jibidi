@@ -524,7 +524,7 @@ export function selectStage(stages: unknown, name: string, version: string): str
 
 async function main() {
   const args = process.argv.slice(2)
-  if (args.length === 1 && args[0] === '--help') {
+  if (args.length === 0 || (args.length === 1 && ['-h', '--help'].includes(args[0]))) {
     console.log(usage)
     return
   }
