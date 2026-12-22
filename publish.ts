@@ -35,7 +35,7 @@ type Published = { sha: string; reconciled: boolean }
 type PendingRelocation = { branch: string; version: string; head: string; sha: string; remote: ReleaseState['remote'] }
 
 export const usage = `Usage:
-  jibidi publish current|major|minor|patch|<version> [--tag <name>]`
+  jibidi current|major|minor|patch|<version> [--tag <name>]`
 
 const short = (sha: string) => sha.slice(0, 7)
 const describe = (candidate: Candidate) => `${short(candidate.sha)} (${candidate.labels.join(', ')})`
@@ -529,7 +529,6 @@ async function main() {
     return
   }
   // Validate argument shape before reading the package or contacting external services.
-  if (args.shift() !== 'publish') throw new Error(usage)
   targetVersion(releaseOptions(args).versionArgs, '0.0.0')
   const root = (await exec('git', ['rev-parse', '--show-toplevel'])).stdout.trim()
   process.chdir(root)

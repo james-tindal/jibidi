@@ -1042,7 +1042,7 @@ test('packed npm bin runs through its installed symlink and uses the caller repo
   const nested = join(f.checkout, 'nested')
   await mkdir(nested)
   await writeFile(join(f.checkout, 'uncommitted.txt'), 'work in progress\n')
-  await assert.rejects(exec(bin, ['publish', 'current'], { cwd: nested }), /Uncommitted changes/)
+  await assert.rejects(exec(bin, ['current'], { cwd: nested }), /Uncommitted changes/)
   assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), f.initial)
 })
 
