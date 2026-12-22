@@ -10,7 +10,7 @@ Run this anywhere in the repository. jibidi uses the `package.json` at the Git r
 
 ## Before your first release
 
-1. Install Git, GitHub CLI (`gh`), Node.js 22.18.0 or later, and npm 11.15.0 or later. Sign in with `gh auth login` and `npm login`. Check your accounts with `gh auth status` and `npm whoami`.
+1. Install Git, GitHub CLI (`gh`), Node.js, and npm 11.15.0 or later. Sign in with `gh auth login` and `npm login`. Check your accounts with `gh auth status` and `npm whoami`.
 2. Use a GitHub repository with `origin` pointing to it and `main` as the default branch. Enable GitHub Actions. You need permission to push commits and workflows, dispatch and rerun workflows, and create releases. Repository rules must let the workflow push version tags such as `v1.2.3`.
 3. Create an npm token with permission to stage the package. Save it as a GitHub Actions repository secret named `NPM_TOKEN` using `gh secret set NPM_TOKEN`. Your local npm account needs permission to approve the release.
 4. Check the package's `name`, `version`, and published files. The workflow installs dependencies and packs the package on Node.js 24. If the package needs a build, run it from `prepack` or `prepare`. To use a specific npm or pnpm version, set `packageManager` in `package.json`, for example `"packageManager": "npm@11.15.0"`. Without a pin, jibidi uses pnpm, even if you have a `package-lock.json`.

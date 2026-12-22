@@ -16,9 +16,6 @@
     "pnpm-build-fixture": "npm:pnpm@10.20.0",
     "pnpm-stage-fixture": "npm:pnpm@12.21.0"
   },
-  "engines": {
-    "node": ">=22.18.0"
-  },
   "scripts": {
     "test": "node --test",
     "build": "tsc && node build-workflow.ts",
