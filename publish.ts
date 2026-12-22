@@ -341,7 +341,7 @@ async function fresh(
     await run('npm', ['pkg', 'delete', 'publishConfig.tag'])
   }
   await git('add', '--update')
-  await git('commit', '--allow-empty', '-m', `release ${target}`)
+  await git('commit', '--allow-empty', '-m', `v${target}`)
   const sha = (await git('rev-parse', 'HEAD')).trim()
   report(`Pushing ${state.branch}`)
   await pushAtomically(run, [

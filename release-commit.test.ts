@@ -46,12 +46,18 @@ async function commitFile(run: Run, name: string, message = name) {
 async function generateRelease(run: Run, checkout: string, version: string) {
   await writeFile(join(checkout, 'package.json'), JSON.stringify({ name: 'example', version }) + '\n')
   await run('git', ['add', 'package.json'])
-  await run('git', ['commit', '-m', `release ${version}`])
+  await run('git', ['commit', '-m', `v${version}`])
   await run('git', ['tag', '-a', `v${version}`, '-m', `v${version}`])
   return (await run('git', ['rev-parse', 'HEAD'])).trim()
 }
 
-test('recognizes a generated release only when it changes just the version', async t => {
+test('rejects an empty release commit whose version disagrees with package.json', async t => {
+  const f = await sandbox(t)
+  await f.run('git', ['commit', '--allow-empty', '-m', 'v1.2.4'])
+  assert.equal(await generatedRelease(f.run, 'HEAD', '1.2.4'), undefined)
+})
+
+test('recognizes a version bump but rejects unrelated changes', async t => {
   const f = await sandbox(t)
   const sha = await generateRelease(f.run, f.checkout, '1.2.4')
   assert.deepEqual(await generatedRelease(f.run, 'HEAD', '1.2.4'), {
@@ -68,7 +74,7 @@ test('recognizes a generated release only when it changes just the version', asy
 test('rejects a commit whose message is not exactly the release message', async t => {
   const f = await sandbox(t)
   await generateRelease(f.run, f.checkout, '1.2.4')
-  await f.run('git', ['commit', '--amend', '-m', 'release 1.2.4 with notes'])
+  await f.run('git', ['commit', '--amend', '-m', 'v1.2.4 with notes'])
   assert.equal(await generatedRelease(f.run, 'HEAD', '1.2.4'), undefined)
 })
 
@@ -78,7 +84,7 @@ test('does not treat a merge that contains a release as a generated release', as
   await commitFile(f.run, 'side.txt')
   await f.run('git', ['checkout', '-q', 'main'])
   await generateRelease(f.run, f.checkout, '1.2.4')
-  await f.run('git', ['merge', '--no-ff', '-m', 'release 1.2.4', 'side'])
+  await f.run('git', ['merge', '--no-ff', '-m', 'v1.2.4', 'side'])
   assert.equal(await generatedRelease(f.run, 'HEAD', '1.2.4'), undefined)
 })
 
@@ -162,7 +168,7 @@ test('relocation moves the release commit to the top and keeps the file tree', a
   const moved = await relocateRelease(f.run, releaseCommit)
   assert.notEqual(moved, head)
   assert.equal((await f.run('git', ['rev-parse', 'HEAD^{tree}'])).trim(), tree)
-  assert.equal((await f.run('git', ['log', '--format=%s', '-3'])).trim(), ['release 1.2.4', 'second work', 'first work'].join('\n'))
+  assert.equal((await f.run('git', ['log', '--format=%s', '-3'])).trim(), ['v1.2.4', 'second work', 'first work'].join('\n'))
   assert.equal(JSON.parse(await readFile(join(f.checkout, 'package.json'), 'utf8')).version, '1.2.4')
 })
 

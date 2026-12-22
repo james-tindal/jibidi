@@ -48,7 +48,7 @@ function fixture(overrides: Record<string, string | Error> = {}, accepted = true
     'git show -s --format=%P%n%B release-sha': 'parent-sha\ninitial',
     'npm version 1.0.1 --no-git-tag-version': 'v1.0.1',
     'git add --update': '',
-    'git commit --allow-empty -m release 1.0.1': '',
+    'git commit --allow-empty -m v1.0.1': '',
     [`git push --atomic --force-with-lease=refs/heads/${branch}: origin HEAD:refs/heads/${branch}`]: '',
     [`gh workflow run publish.yml --ref ${branch} -f sha=release-sha`]: '',
     [`gh run list --workflow publish.yml --branch ${branch} --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha`]: '[{"databaseId":42,"headSha":"release-sha"}]',
@@ -414,7 +414,7 @@ for (const [bump, expected] of [['major', '2.0.0'], ['minor', '1.3.0'], ['patch'
     assert.equal(f.prompts.at(-1), `Publish version ${expected}?`)
     const head = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
     assert.equal((await f.dependencies.package()).version, expected)
-    assert.equal((await f.command('git', ['log', '-1', '--format=%s'])).trim(), `release ${expected}`)
+    assert.equal((await f.command('git', ['log', '-1', '--format=%s'])).trim(), `v${expected}`)
     assert.equal((await f.command('git', ['rev-parse', 'HEAD^'])).trim(), f.initial)
     assert.equal((await f.command('git', ['tag', '--list'])).trim(), '')
     assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/heads/main'])).trim(), head)
@@ -430,7 +430,7 @@ for (const [bump, expected] of [['major', '2.0.0'], ['minor', '1.3.0'], ['patch'
 
 async function pushUnstagedRelease(f: Awaited<ReturnType<typeof localRelease>>) {
   await f.command('npm', ['version', '1.2.4', '--no-git-tag-version'])
-  await f.command('git', ['commit', '-am', 'release 1.2.4'])
+  await f.command('git', ['commit', '-am', 'v1.2.4'])
   await f.command('git', ['push', 'origin', 'main'])
   f.dependencies.choose = scriptedChoices(['origin/main', 0]).choose
 }
@@ -460,7 +460,7 @@ test('real Git: an unpushed release is continued and moved to HEAD with leases, 
   assert.notEqual(head, oldRelease)
   assert.equal(bumps, 0)
   assert.equal((await f.dependencies.package()).version, '1.2.4')
-  assert.equal((await f.command('git', ['log', '-1', '--format=%s'])).trim(), 'release 1.2.4')
+  assert.equal((await f.command('git', ['log', '-1', '--format=%s'])).trim(), 'v1.2.4')
   assert.equal((await f.command('git', ['log', '-1', '--format=%s', 'HEAD^'])).trim(), 'fix the build')
   assert.equal((await f.command('git', ['rev-list', '--count', 'HEAD'])).trim(), beforeCount)
   assert.equal(JSON.parse(await f.command('git', ['show', 'HEAD^:package.json'])).version, '1.2.3')
@@ -654,6 +654,28 @@ test('real Git: a pending release is not resumed when a different version is req
   const before = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
   await assert.rejects(publish('2.0.0', f.dependencies), /1\.2\.4.*pending/i)
   assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), before)
+})
+
+test('real Git: retrying current reuses an empty release commit at HEAD', async t => {
+  const f = await localRelease(t)
+  await f.command('git', ['commit', '--allow-empty', '-m', 'v1.2.3'])
+  await f.command('git', ['push', 'origin', 'main'])
+  const sha = await f.command('git', ['rev-parse', 'HEAD'])
+  await publish('current', f.dependencies)
+  assert.equal(await f.command('git', ['rev-parse', 'HEAD']), sha)
+  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.3']), sha)
+})
+
+test('real Git: retrying current moves the empty release commit above a fix', async t => {
+  const f = await localRelease(t)
+  await f.command('git', ['commit', '--allow-empty', '-m', 'v1.2.3'])
+  await f.command('git', ['push', 'origin', 'main'])
+  await commitFile(f, 'fix.txt', 'fix the build')
+  f.dependencies.choose = scriptedChoices(['origin/main', 0]).choose
+  await publish('current', f.dependencies)
+  assert.equal(await f.command('git', ['log', '--format=%s', '-3']), 'v1.2.3\nfix the build\ninitial\n')
+  assert.equal(await f.command('git', ['diff', 'HEAD^', 'HEAD']), '')
+  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.3']), await f.command('git', ['rev-parse', 'HEAD']))
 })
 
 test('real Git: a failed dispatch leaves the release commit untagged and retryable', async t => {

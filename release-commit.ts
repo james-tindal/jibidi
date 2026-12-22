@@ -49,18 +49,27 @@ export async function generatedRelease(run: Run, commit: string, version: string
   const git = (...args: string[]) => run('git', args)
   const sha = (await git('rev-parse', '--verify', `${commit}^{commit}`)).trim()
   const [parents, ...message] = (await git('show', '-s', '--format=%P%n%B', sha)).trim().split('\n')
-  if (!parents || parents.split(' ').length !== 1 || message.join('\n').trim() !== `release ${version}`) return undefined
+  if (!parents || parents.split(' ').length !== 1 || message.join('\n').trim() !== `v${version}`) return undefined
   const entries = (await git('diff-tree', '--no-commit-id', '--raw', '-r', sha)).trim().split('\n').filter(Boolean).map(line => {
     const [metadata, file] = line.split('\t')
     return { fields: metadata.slice(1).split(/\s+/), file }
   })
+  if (entries.length === 0) {
+    const pkg = JSON.parse(await git('show', `${sha}:package.json`))
+    return pkg.version === version ? { sha, parent: parents, version } : undefined
+  }
   if (entries.some(({ fields }) => fields[0] !== fields[1] || fields[4] !== 'M')) return undefined
   const files = entries.map(entry => entry.file)
-  if (!files.includes('package.json') || files.some(file => !releaseFiles.includes(file))) return undefined
+  if (files.some(file => !releaseFiles.includes(file))) return undefined
+  const sameVersion = JSON.parse(await git('show', `${parents}:package.json`)).version === version
+  if (!sameVersion && !files.includes('package.json')) return undefined
   for (const file of files) {
     const before = await git('show', `${parents}:${file}`)
     const after = await git('show', `${sha}:${file}`)
-    if (file === 'package.json' && JSON.parse(before).version === version) return undefined
+    if (sameVersion) {
+      if (!isDeepStrictEqual(JSON.parse(before), JSON.parse(after))) return undefined
+      continue
+    }
     if (file === 'package.json') {
       const tag = JSON.parse(after).publishConfig?.tag
       if (tag !== undefined && typeof tag !== 'string') return undefined
@@ -137,7 +146,7 @@ export async function relocateRelease(run: Run, release: ReleaseCommit): Promise
   const tree = (await git('rev-parse', 'HEAD^{tree}')).trim()
   try {
     await git('rebase', '--empty=keep', '--reapply-cherry-picks', '--onto', release.parent, release.sha)
-    await git('cherry-pick', release.sha)
+    await git('cherry-pick', '--allow-empty', release.sha)
   } catch (error) {
     throw new Error(`History relocation stopped before any push. Resolve or abort the current rebase/cherry-pick before retrying.\n${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
