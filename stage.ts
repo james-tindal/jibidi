@@ -62,11 +62,6 @@ export async function stage(dependencies: Dependencies) {
   const upload = manager.name === publishingManager.name && manager.version === publishingManager.version
     ? build : await install(publishingManager)
   const { name, version } = dependencies.package
-  const existing = stagedVersions(await upload(['stage', 'list', name, '--json'], root)).filter(entry => entry.version === version)
-  // The stage listing does not expose a verifiable source commit, so an existing staged version is never reused or uploaded again.
-  if (existing.length > 0) {
-    throw new Error(`${name}@${version} is already staged (${existing.map(entry => entry.id).join(', ')}). Nothing uploaded. Inspect with npm stage view <id>, then approve or reject it.`)
-  }
   report(`Staging ${artifact} with ${publishingManager.name}@${publishingManager.version}`)
   const output = await upload(['--pm-on-fail=ignore', 'stage', 'publish', artifact, '--access', 'public', '--provenance', '--ignore-scripts', '--json', '--reporter=silent'], root)
   const summary: unknown = JSON.parse(output)
@@ -76,18 +71,6 @@ export async function stage(dependencies: Dependencies) {
     throw new Error(`Missing stage ID for ${name}@${version}.`)
   }
   return entry.stageId
-}
-
-export function stagedVersions(listing: string): { id: string; version: string }[] {
-  const entries: unknown = JSON.parse(listing)
-  if (!Array.isArray(entries)) throw new Error('stage list did not return an array. Nothing uploaded.')
-  return entries.map(entry => {
-    if (entry === null || typeof entry !== 'object' || !('id' in entry) || !('version' in entry)
-      || typeof entry.id !== 'string' || typeof entry.version !== 'string') {
-      throw new Error('Unexpected stage list entry. Nothing uploaded.')
-    }
-    return { id: entry.id, version: entry.version }
-  })
 }
 
 export function managerEnvironment(binDirectory: string): NodeJS.ProcessEnv {

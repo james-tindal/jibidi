@@ -37,6 +37,9 @@ function fixture(overrides: Record<string, string | Error> = {}, accepted = true
     'gh release view v1.0.1 --json url': new Error('release not found'),
     'gh release create v1.0.1 --verify-tag --title v1.0.1 --generate-notes --latest': 'https://example.test/releases/v1.0.1',
     'npm whoami': 'publisher',
+    'git remote get-url origin': 'git@github.com:owner/project.git',
+    'git config --local --default  --get jibidi.bootstrap': '',
+    'npm trust list example-package --json': JSON.stringify({ type: 'github', repository: 'owner/project', file: 'publish.yml', permissions: ['createStagedPackage'] }),
     'npm view example-package versions --json': '["0.0.0-stage"]',
     'npm --version': '11.20.0',
     'git fetch --no-tags origin main': '',
@@ -66,6 +69,9 @@ function fixture(overrides: Record<string, string | Error> = {}, accepted = true
     async run(file: string, args: string[]) {
       const command = [file, ...args].join(' ')
       calls.push(command)
+      if (command === 'npm stage list example-package --json' && !calls.some(call => call.startsWith('gh workflow run'))) {
+        return JSON.stringify([{ id: 'older', packageName: 'example-package', version: '0.9.0', status: 'staged' }])
+      }
       const answer = answers[command]
       if (answer === undefined) throw new Error(`Unexpected command: ${command}`)
       if (answer instanceof Error) throw answer
@@ -76,10 +82,11 @@ function fixture(overrides: Record<string, string | Error> = {}, accepted = true
     async choose(message: string) { throw new Error(`Unexpected choice: ${message}`) },
     report(message: string) { reports.push(message) },
     sleep: async () => {},
+    interactiveNpm(args) { assert.fail(`Unexpected interactive npm command: ${args.join(' ')}`) },
     approve(id: string) { calls.push(`approve ${id}`); approved.push(id) },
     async installWorkflow() { calls.push('install workflow') },
     async stageId(runId) { calls.push(`stage artifact ${runId}`); return 'release-stage' },
-    package: async () => ({ name: 'example-package', version }),
+    package: async () => ({ name: 'example-package', version, repository: 'github:owner/project' }),
   }
   return { calls, prompts, reports, approved, dependencies, answers }
 }
@@ -99,7 +106,8 @@ test('bumps, pushes atomically, follows the exact workflow, then approves only t
   assert.equal(f.reports.includes('stage: Upload'), true)
   assert.ok(f.calls.indexOf('gh workflow run publish.yml --ref main -f sha=release-sha') > f.calls.findIndex(call => call.startsWith('git push')))
   assert.equal(f.calls.includes('git push --atomic --force-with-lease=refs/heads/main: origin HEAD:refs/heads/main'), true)
-  assert.equal(f.calls.indexOf('npm stage list example-package --json') > f.calls.indexOf('gh run view 42 --json status,conclusion,url,jobs'), true)
+  assert.ok(f.calls.indexOf('npm stage list example-package --json') < f.calls.findIndex(call => call.startsWith('gh workflow run')))
+  assert.ok(f.calls.lastIndexOf('npm stage list example-package --json') > f.calls.indexOf('gh run view 42 --json status,conclusion,url,jobs'))
 })
 
 test('does not approve a stage that does not match the workflow artifact', async () => {
@@ -176,11 +184,78 @@ test('a published version never gets a new upload, tag, or push', async () => {
   }
 })
 
-test('allows first publication only for npm E404, not authentication or network errors', async () => {
-  const missing = Object.assign(new Error('package not found'), { stdout: '{"error":{"code":"E404"}}' })
-  const first = fixture({ 'npm view example-package versions --json': missing })
-  await publish('patch', first.dependencies)
-  assert.deepEqual(first.approved, ['release-stage'])
+test('real Git: first release resumes after interrupted rejection without repeating staging or trust', async t => {
+  const f = await localRelease(t)
+  await f.command('npm', ['pkg', 'delete', 'repository'])
+  await f.command('git', ['commit', '-am', 'remove repository metadata'])
+  const run = f.dependencies.run
+  let created = false
+  let trusted = false
+  let rejected = false
+  let attempts = 0
+  f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'view' && !created) {
+      throw Object.assign(new Error('package not found'), { stdout: '{"error":{"code":"E404"}}' })
+    }
+    if (file === 'npm' && args[0] === 'stage' && args[1] === 'publish') {
+      assert.equal(created, false)
+      assert.deepEqual(args.slice(2), ['.', '--access', 'public', '--provenance=false', '--json'])
+      created = true
+      return JSON.stringify({ 'example-package': { stageId: 'temporary' } })
+    }
+    if (file === 'npm' && args[0] === 'stage' && !rejected) {
+      return JSON.stringify([{ id: 'temporary', packageName: 'example-package', version: '1.2.4', status: 'staged' }])
+    }
+    if (file === 'npm' && args[0] === 'trust' && !trusted) return ''
+    if (file === 'gh' && args[0] === 'workflow') assert.ok(rejected)
+    return run(file, args)
+  }
+  f.dependencies.interactiveNpm = args => {
+    if (args[0] === 'trust') {
+      assert.ok(created && !trusted)
+      assert.deepEqual(args, ['trust', 'github', 'example-package', '--repo', 'owner/project', '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
+      trusted = true
+      return
+    }
+    assert.ok(trusted)
+    assert.deepEqual(args, ['stage', 'reject', 'temporary'])
+    if (++attempts === 1) throw new Error('2FA interrupted')
+    rejected = true
+  }
+  await assert.rejects(publish('patch', f.dependencies), /2FA interrupted/)
+  assert.deepEqual(f.approved, [])
+  assert.deepEqual((await f.dependencies.package()).repository, { type: 'git', url: 'git+https://github.com/owner/project.git' })
+  const sha = await f.command('git', ['rev-parse', 'HEAD'])
+  await publish('current', f.dependencies)
+  assert.equal(await f.command('git', ['rev-parse', 'HEAD']), sha)
+  assert.deepEqual(f.approved, ['local-release-stage'])
+  assert.equal(await f.command('git', ['config', '--local', '--default', '', '--get', 'jibidi.bootstrap']), '\n')
+})
+
+test('local preflight refuses an existing stage for the same version or a malformed listing', async () => {
+  for (const [listing, error] of [
+    ['[{"id":"other","packageName":"example-package","version":"1.0.1"}]', /already staged/],
+    ['{}', /did not return an array/],
+    ['[{"version":"1.0.1"}]', /Unexpected stage list entry/],
+  ] as const) {
+    const f = fixture()
+    const run = f.dependencies.run
+    f.dependencies.run = async (file, args) => file === 'npm' && args[0] === 'stage' ? listing : run(file, args)
+    await assert.rejects(publish('patch', f.dependencies), error)
+    assert.ok(!f.calls.some(call => call.startsWith('gh workflow run')))
+    assert.deepEqual(f.approved, [])
+  }
+})
+
+test('reuses matching stage permission among multiple trusted publishers', async () => {
+  const f = fixture()
+  const key = 'npm trust list example-package --json'
+  f.answers[key] = `{"type":"gitlab"}\n\n${f.answers[key]}`
+  await publish('patch', f.dependencies)
+  assert.deepEqual(f.approved, ['release-stage'])
+})
+
+test('does not bootstrap on authentication or network errors', async () => {
   for (const error of [
     Object.assign(new Error('unauthorized'), { stdout: '{"error":{"code":"E401"}}' }),
     Object.assign(new Error('network failure'), { stdout: '' }),
@@ -344,7 +419,7 @@ async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }
     (await exec(file, args, { cwd: checkout, env })).stdout
   await command('git', ['init', '--bare', '--initial-branch=main', remote])
   await command('git', ['init', '--initial-branch=main'])
-  await writeFile(join(checkout, 'package.json'), JSON.stringify({ name: 'example-package', version: '1.2.3' }) + '\n')
+  await writeFile(join(checkout, 'package.json'), JSON.stringify({ name: 'example-package', version: '1.2.3', repository: 'github:owner/project' }) + '\n')
   await mkdir(join(checkout, '.github', 'workflows'), { recursive: true })
   await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url)))
   await command('git', ['add', 'package.json', '.github/workflows/publish.yml'])
@@ -357,6 +432,7 @@ async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }
   let dispatched: string | undefined
   const fakeRun = f.dependencies.run
   f.dependencies.run = async (file, args) => {
+    if (file === 'git' && args[0] === 'remote' && args[1] === 'get-url') return fakeRun(file, args)
     if (file === 'git' || (file === 'npm' && ['version', 'pkg'].includes(args[0]))) return command(file, args)
     if (file === 'gh' && args[0] === 'release' && args[1] === 'view') {
       if (!releases.has(args[2])) throw new Error('release not found')

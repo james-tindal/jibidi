@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { buildManager, managerEnvironment, publishingManager, stage, stagedVersions } from './stage.ts'
+import { buildManager, managerEnvironment, publishingManager, stage } from './stage.ts'
 import type { Manager } from './stage.ts'
 
 const exec = promisify(execFile)
@@ -22,7 +22,7 @@ function fixture(packageManager?: string) {
       installs.push(manager)
       return async (args: string[], cwd: string): Promise<string> => {
         calls.push(`${manager.name}@${manager.version} ${args.join(' ')} in ${cwd}`)
-        return args[1] === 'list' ? '[]' : args.includes('publish') ? JSON.stringify({ fixture: { stageId: 'stage-1' } }) : ''
+        return args.includes('publish') ? JSON.stringify({ fixture: { stageId: 'stage-1' } }) : ''
       }
     },
     hasFile: async (_path: string) => false,
@@ -47,7 +47,6 @@ test('old npm prepares the artifact and recent pnpm stages that tarball without 
   assert.deepEqual(f.calls, [
     'npm@10.9.4 install in /project',
     'npm@10.9.4 pack --pack-destination /artifacts in /project',
-    `pnpm@${publishingManager.version} stage list fixture --json in /project`,
     `pnpm@${publishingManager.version} --pm-on-fail=ignore stage publish /artifacts/package.tgz --access public --provenance --ignore-scripts --json --reporter=silent in /project`,
   ])
 })
@@ -128,7 +127,6 @@ fs.appendFileSync('build-count.txt', 'built\\n')
         await mkdir(bin, { recursive: true })
         await symlink(executable, join(bin, selected.name))
         return async (args, cwd) => {
-          if (args[1] === 'list') return '[]'
           if (args.includes('stage')) {
             uploads.push(args)
             const result = await exec(executable, [
@@ -164,34 +162,6 @@ fs.appendFileSync('build-count.txt', 'built\\n')
   })
 }
 
-test('refuses to upload when the exact version is already staged, because its source commit cannot be checked', async () => {
-  const f = fixture('npm@10.9.4')
-  const install = f.dependencies.install
-  f.dependencies.install = async manager => {
-    const run = await install(manager)
-    return async (args, cwd) => {
-      if (args[1] === 'list') {
-        f.calls.push(`${manager.name}@${manager.version} ${args.join(' ')} in ${cwd}`)
-        return JSON.stringify([{ id: 'stage-1', version: '1.0.0' }, { id: 'stage-2', version: '0.9.0' }])
-      }
-      return run(args, cwd)
-    }
-  }
-  await assert.rejects(stage(f.dependencies), /fixture@1.0.0 is already staged \(stage-1\)\. Nothing uploaded/)
-  assert.equal(f.calls.some(call => call.includes('stage publish')), false)
-})
-
-test('uploads when only other versions are staged', async () => {
-  const f = fixture('npm@10.9.4')
-  const install = f.dependencies.install
-  f.dependencies.install = async manager => {
-    const run = await install(manager)
-    return async (args, cwd) => (args[1] === 'list' ? JSON.stringify([{ id: 'stage-2', version: '0.9.0' }]) : run(args, cwd))
-  }
-  await stage(f.dependencies)
-  assert.equal(f.calls.some(call => call.includes('stage publish')), true)
-})
-
 test('rejects a publish response without a stage ID', async () => {
   const f = fixture()
   const install = f.dependencies.install
@@ -200,10 +170,4 @@ test('rejects a publish response without a stage ID', async () => {
     return async (args, cwd) => args.includes('publish') ? JSON.stringify({ fixture: {} }) : run(args, cwd)
   }
   await assert.rejects(stage(f.dependencies), /Missing stage ID/)
-})
-
-test('a malformed stage listing prevents upload', () => {
-  assert.throws(() => stagedVersions('{}'), /did not return an array/)
-  assert.throws(() => stagedVersions('[{"version":"1.0.0"}]'), /Unexpected stage list entry/)
-  assert.deepEqual(stagedVersions('[{"id":"a","version":"1.0.0"}]'), [{ id: 'a', version: '1.0.0' }])
 })

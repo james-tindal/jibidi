@@ -31,7 +31,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org/
 
       - name: Install jibidi
         run: |
@@ -42,7 +41,6 @@ jobs:
       - name: Stage package with provenance
         run: node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/stage.js"
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           JIBIDI_STAGE_ID_PATH: ${{ runner.temp }}/jibidi-stage-id
 
       - name: Save stage ID

@@ -13,13 +13,14 @@ import type { Candidate, ReleaseCommit, ReleaseState, Run } from './release-comm
 
 const exec = promisify(execFile)
 
-type Package = { name: string; version: string; publishConfig?: { tag?: string } }
+type Package = { name: string; version: string; repository?: string | { url?: string }; publishConfig?: { tag?: string } }
 type Dependencies = {
   run: Run
   confirm: (message: string) => Promise<boolean>
   choose: (message: string, options: string[]) => Promise<number | undefined>
   report: (message: string) => void
   sleep: (milliseconds: number) => Promise<void>
+  interactiveNpm: (args: string[]) => void
   approve: (id: string) => void
   installWorkflow: () => Promise<void>
   stageId: (runId: number) => Promise<string>
@@ -97,7 +98,7 @@ async function publishedVersions(run: Run, name: string): Promise<string[]> {
   }
   const versions: unknown = JSON.parse(output)
   if (typeof versions === 'string') return [versions]
-  if (!Array.isArray(versions) || !versions.every(version => typeof version === 'string')) {
+  if (!Array.isArray(versions) || !versions.length || !versions.every(version => typeof version === 'string')) {
     throw new Error(`Unexpected npm versions response for ${name}.`)
   }
   return versions
@@ -131,7 +132,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
     }
     await finishRelocation(pending, dependencies)
     if (versions.includes(pending.version)) return finishPublished(current.name, pending.version, dependencies)
-    return publishStaged(current.name, pending.version, pending.branch, { sha: pending.sha, reconciled: true }, dependencies)
+    return publishStaged(current.name, pending.version, pending.branch, { sha: pending.sha, reconciled: true }, dependencies, versions.length === 0)
   }
   // A published version is never uploaded, retagged, or republished. Only its missing GitHub release is finished.
   if (versions.includes(target)) return finishPublished(current.name, target, dependencies)
@@ -156,7 +157,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const result = pendingRelease
     ? await reconcile(state, head, target, distTag, dependencies)
     : await fresh({ state, head, current, target, ahead, distTag }, dependencies)
-  await publishStaged(current.name, target, branch, result, dependencies)
+  await publishStaged(current.name, target, branch, result, dependencies, versions.length === 0)
 }
 
 const pendingPath = async (run: Run) => (await run('git', ['rev-parse', '--path-format=absolute', '--git-path', 'jibidi-pending-relocation.json'])).trim()
@@ -333,6 +334,12 @@ async function fresh(
       report('The staging workflow is committed locally and will be included in the release push')
     }
   }
+  if (!current.repository || (typeof current.repository === 'object' && !current.repository.url)) {
+    const repo = await githubOrigin(run)
+    await run('npm', ['pkg', 'set', 'repository.type=git', `repository.url=git+https://github.com/${repo}.git`])
+    // Keep the version commit independently recognisable on retries.
+    await git('commit', '-m', 'add GitHub repository for npm provenance', '--', 'package.json')
+  }
   report(`Preparing ${target}`)
   await run('npm', ['version', target, '--no-git-tag-version', ...(target === current.version ? ['--allow-same-version'] : [])])
   if (distTag !== undefined) {
@@ -365,7 +372,75 @@ async function finishPublished(name: string, version: string, dependencies: Depe
   await ensureGithubRelease(dependencies, name, version, sha, true)
 }
 
-async function publishStaged(name: string, version: string, branch: string, published: Published, dependencies: Dependencies) {
+async function githubOrigin(run: Run) {
+  const origin = (await run('git', ['remote', 'get-url', 'origin'])).trim()
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(origin)
+  if (!match) throw new Error('Expected origin to point to a GitHub repository.')
+  return match[1]
+}
+
+async function ensureTrust(name: string, dependencies: Dependencies) {
+  const { run, confirm, interactiveNpm } = dependencies
+  const repo = await githubOrigin(run)
+  const output = (await run('npm', ['trust', 'list', name, '--json'])).trim()
+  // npm prints separate pretty-printed objects, not an array, for multiple publishers.
+  const publishers = output ? JSON.parse(`[${output.replace(/}\s*\n\s*{/g, '},{')}]`).flat() : []
+  if (publishers.some((p: { type: string; repository: string; file: string; environment?: string; permissions?: string[] }) =>
+    p.type === 'github' && p.repository === repo && p.file === 'publish.yml' && !p.environment && p.permissions?.includes('createStagedPackage'))) return
+  if (!await confirm(`Allow ${repo} (.github/workflows/publish.yml) to stage ${name} on npm?`)) throw new Error('Release cancelled.')
+  interactiveNpm(['trust', 'github', name, '--repo', repo, '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
+}
+
+async function listStages(run: Run, name: string) {
+  const stages = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
+  if (!Array.isArray(stages)) throw new Error('npm stage list did not return an array.')
+  for (const stage of stages) {
+    if (typeof stage?.id !== 'string' || !stage.id || typeof stage.version !== 'string' || typeof stage.packageName !== 'string') {
+      throw new Error('Unexpected stage list entry. No approval attempted.')
+    }
+  }
+  return stages.filter(stage => stage.packageName === name)
+}
+
+async function prepareStages(name: string, version: string, sha: string, missing: boolean, dependencies: Dependencies) {
+  const { run, confirm, interactiveNpm, report } = dependencies
+  const git = (...args: string[]) => run('git', args)
+  const saved = (await git('config', '--local', '--default', '', '--get', 'jibidi.bootstrap')).trim()
+  let bootstrap = saved && JSON.parse(saved)
+  if (bootstrap && (bootstrap.name !== name || bootstrap.version !== version)) {
+    throw new Error(`Finish bootstrapping ${bootstrap.name}@${bootstrap.version} before releasing ${name}@${version}.`)
+  }
+  if (missing && !bootstrap) {
+    if ((await git('rev-parse', 'HEAD')).trim() !== sha) throw new Error(`Check out release commit ${sha} before staging a new package.`)
+    if (!await confirm(`Create ${name} on npm with a public 0.0.0-stage placeholder? The temporary local stage will be rejected before CI stages ${version} with provenance.`)) {
+      throw new Error('Release cancelled.')
+    }
+    const result = JSON.parse(await run('npm', ['stage', 'publish', '.', '--access', 'public', '--provenance=false', '--json']))
+    const id = (result[name] ?? result).stageId
+    if (typeof id !== 'string' || !id.trim()) throw new Error(`Missing bootstrap stage ID. Inspect npm stage list ${name} before retrying.`)
+    bootstrap = { name, version, id }
+    report(`Temporary npm stage: ${id}. Do not approve it.`)
+    await git('config', '--local', 'jibidi.bootstrap', JSON.stringify(bootstrap))
+  }
+  let stages = await listStages(run, name)
+  if (bootstrap) {
+    await ensureTrust(name, dependencies)
+    if (stages.some(stage => stage.id === bootstrap.id && stage.version === version)) {
+      report(`Rejecting temporary stage ${bootstrap.id}. Complete npm's 2FA prompt.`)
+      interactiveNpm(['stage', 'reject', bootstrap.id])
+      stages = await listStages(run, name)
+      if (stages.some(stage => stage.id === bootstrap.id)) throw new Error(`Temporary stage ${bootstrap.id} is still present. Retry before publishing.`)
+    } else if (missing) {
+      throw new Error(`Cannot verify temporary stage ${bootstrap.id}. Check npm stage list ${name} before retrying.`)
+    }
+    await git('config', '--local', '--unset', 'jibidi.bootstrap')
+  }
+  const matches = stages.filter(stage => stage.version === version)
+  if (!bootstrap && !matches.length) await ensureTrust(name, dependencies)
+  return matches
+}
+
+async function publishStaged(name: string, version: string, branch: string, published: Published, dependencies: Dependencies, missing: boolean) {
   const { run, report, sleep, approve } = dependencies
   const tag = `v${version}`
   const { sha } = published
@@ -373,11 +448,11 @@ async function publishStaged(name: string, version: string, branch: string, publ
   let id = previous[0]
   const prior = id === undefined ? undefined : await waitForWorkflow(id, dependencies)
   let retryTag = false
-  if (published.reconciled) {
-    const stages: unknown = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
-    if (!Array.isArray(stages)) throw new Error('npm stage list did not return an array.')
-    if (stages.some(stage => stage !== null && typeof stage === 'object' && stage.packageName === name && stage.version === version)) {
-      const stageId = selectStage(stages, name, version)
+  const existing = await prepareStages(name, version, sha, missing, dependencies)
+  if (existing.length) {
+    if (!published.reconciled) throw new Error(`${name}@${version} is already staged. No upload attempted.`)
+    {
+      const stageId = selectStage(existing, name, version)
       const runs: { databaseId: number; headSha: string }[] = JSON.parse(await run('gh', [
         'run', 'list', '--workflow', 'publish.yml', '--branch', branch, '--commit', sha,
         '--event', 'workflow_dispatch', '--status', 'success', '--limit', '1000', '--json', 'databaseId,headSha',
@@ -423,8 +498,7 @@ async function publishStaged(name: string, version: string, branch: string, publ
     throw new Error(`Staging workflow did not succeed. No approval attempted.\n${logs}`)
   }
   report(`Looking up staged ${name}@${version}`)
-  const stages = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
-  const stageId = selectStage(stages, name, version)
+  const stageId = selectStage(await listStages(run, name), name, version)
   const workflowStageId = (await dependencies.stageId(id)).trim()
   if (!workflowStageId || workflowStageId !== stageId) {
     throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
@@ -565,6 +639,13 @@ async function main() {
         await writeFile('.github/workflows/publish.yml', await readFile(new URL('./publish.yml', import.meta.url)))
       },
       package: async () => JSON.parse(await readFile('package.json', 'utf8')),
+      interactiveNpm(args) {
+        terminal.pause()
+        const result = spawnSync('npm', args, { stdio: 'inherit' })
+        terminal.resume()
+        if (result.error) throw result.error
+        if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed (${result.signal ?? result.status}).`)
+      },
       approve(id) {
         terminal.close()
         const result = spawnSync('npm', ['stage', 'approve', id], { stdio: 'inherit' })
