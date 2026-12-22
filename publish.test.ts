@@ -779,6 +779,38 @@ test('real Git: after rejection, dispatches once and waits for a new run before 
   assert.deepEqual(f.approved, ['replacement'])
 })
 
+test('real Git: retries only the failed tag job for a verified npm stage', async t => {
+  const f = await localRelease(t)
+  const run = f.dependencies.run
+  let rerun = false
+  f.dependencies.run = async (file, args) => {
+    if (file === 'gh' && args[1] === 'list' && args.includes('--status')) return '[]'
+    if (file === 'gh' && args[1] === 'view' && !rerun) {
+      if (args.includes('--log-failed')) return 'tag push rejected'
+      return JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'failed-run', jobs: [
+        { name: 'tag', steps: [{ name: 'Tag staged release', status: 'completed', conclusion: 'failure' }] },
+      ] })
+    }
+    if (file === 'gh' && args[0] === 'api') return rerun ? '2' : '1'
+    if (file === 'gh' && args[1] === 'rerun') {
+      assert.deepEqual(args, ['run', 'rerun', '42', '--failed'])
+      rerun = true
+      return ''
+    }
+    return run(file, args)
+  }
+  await assert.rejects(publish('patch', f.dependencies), /tag push rejected/)
+  const stageId = f.dependencies.stageId
+  f.dependencies.stageId = async () => 'another-stage'
+  await assert.rejects(publish('current', f.dependencies), /No workflow .* identifies staged/)
+  assert.equal(rerun, false)
+  assert.deepEqual(f.approved, [])
+  f.dependencies.stageId = stageId
+  await publish('current', f.dependencies)
+  assert.equal(rerun, true)
+  assert.deepEqual(f.approved, ['local-release-stage'])
+})
+
 test('real Git: resumes an existing stage from its matching workflow artifact', async t => {
   const f = await localRelease(t)
   await publish('patch', f.dependencies)

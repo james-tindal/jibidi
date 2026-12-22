@@ -372,6 +372,7 @@ async function publishStaged(name: string, version: string, branch: string, publ
   const previous = published.reconciled ? await workflowRuns(run, branch, sha) : []
   let id = previous[0]
   const prior = id === undefined ? undefined : await waitForWorkflow(id, dependencies)
+  let retryTag = false
   if (published.reconciled) {
     const stages: unknown = JSON.parse(await run('npm', ['stage', 'list', name, '--json']))
     if (!Array.isArray(stages)) throw new Error('npm stage list did not return an array.')
@@ -390,17 +391,21 @@ async function publishStaged(name: string, version: string, branch: string, publ
         await ensureGithubRelease(dependencies, name, version, sha, false)
         return
       }
-      throw new Error(`No workflow at ${short(sha)} identifies staged ${name}@${version} (${stageId}). No approval attempted.`)
+      retryTag = prior?.conclusion === 'failure' && prior.jobs.some(job =>
+        job.name === 'tag' && job.steps.some(step => step.name === 'Tag staged release' && step.conclusion === 'failure')
+      ) && (await dependencies.stageId(id)).trim() === stageId
+      if (!retryTag) throw new Error(`No workflow at ${short(sha)} identifies staged ${name}@${version} (${stageId}). No approval attempted.`)
     }
   }
   if (!prior || prior.conclusion === 'success') {
     id = await dispatchWorkflow(run, sleep, report, branch, sha, previous)
   } else {
-    if (!await dependencies.confirm(`Rerun failed publish action ${id} for ${tag} at ${short(sha)}?`)) {
+    const action = retryTag ? 'tag job' : 'publish action'
+    if (!await dependencies.confirm(`Rerun failed ${action} ${id} for ${tag} at ${short(sha)}?`)) {
       throw new Error('Release cancelled. Nothing changed.')
     }
     const previousAttempt = Number((await run('gh', ['api', `repos/{owner}/{repo}/actions/runs/${id}`, '--jq', '.run_attempt'])).trim())
-    await run('gh', ['run', 'rerun', String(id)])
+    await run('gh', ['run', 'rerun', String(id), ...(retryTag ? ['--failed'] : [])])
     let started = false
     for (let attempt = 0; attempt < 30; attempt++) {
       const nextAttempt = Number((await run('gh', ['api', `repos/{owner}/{repo}/actions/runs/${id}`, '--jq', '.run_attempt'])).trim())

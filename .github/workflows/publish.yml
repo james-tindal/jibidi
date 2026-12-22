@@ -45,14 +45,22 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           JIBIDI_STAGE_ID_PATH: ${{ runner.temp }}/jibidi-stage-id
 
-      - name: Tag staged release
-        run: |
-          version=$(git show HEAD:package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).version')
-          git push origin "$GITHUB_SHA:refs/tags/v$version"
-
       - name: Save stage ID
         uses: actions/upload-artifact@v4
         with:
           name: jibidi-stage-id
           path: ${{ runner.temp }}/jibidi-stage-id
           if-no-files-found: error
+
+  tag:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Tag staged release
+        run: |
+          version=$(git show HEAD:package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).version')
+          git push origin "$GITHUB_SHA:refs/tags/v$version"
