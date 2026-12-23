@@ -280,6 +280,31 @@ test('first publication preserves the bootstrap until registry confirmation and 
   assert.equal(await f.git('rev-parse', 'HEAD'), f.state.sha)
 })
 
+test('a saved bootstrap retries interactive trust without listing publishers or registering twice', async t => {
+  const f = await fixture(t)
+  f.state.versions = ['0.0.0-stage']
+  f.state.trusted = false
+  f.state.stages.push(f.entry('temporary', '0.0.0-bootstrap'))
+  await f.git('config', '--local', 'jibidi.bootstrap', JSON.stringify({ name: 'example-package', version: '2.0.0', id: 'temporary' }))
+  const interactive = f.dependencies.interactiveNpm
+  f.dependencies.interactiveNpm = args => {
+    assert.equal(args[0], 'trust')
+    throw new Error('2FA cancelled')
+  }
+  f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'trust') assert.fail('Noninteractive trust lookup requires a TTY')
+    if (file === 'gh' && args[0] === 'api') throw new Error('dispatch interrupted')
+    return f.run(file, args)
+  }
+  await assert.rejects(f.release('major'), /2FA cancelled/)
+  assert.equal(await f.git('config', '--local', '--default', '', '--get', 'jibidi.publisher'), '')
+  f.dependencies.interactiveNpm = interactive
+  await assert.rejects(f.release('major'), /dispatch interrupted/)
+  await assert.rejects(f.release('current'), /dispatch interrupted/)
+  assert.deepEqual(f.state.events, ['trust'])
+  assert.equal(f.state.stages[0].id, 'temporary')
+})
+
 test('failed staging leaves main and the tag untouched; current retries against the prepared SHA', async t => {
   const f = await fixture(t)
   f.state.stageFailure = true

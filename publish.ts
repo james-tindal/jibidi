@@ -156,16 +156,27 @@ async function githubOrigin(run: Run) {
   return match[1]
 }
 
-async function ensureTrust(name: string, dependencies: Dependencies) {
-  const { run, interactiveNpm } = dependencies
-  const repo = await githubOrigin(run)
+async function hasPublisher(run: Run, name: string, repo: string) {
   const output = (await run('npm', ['trust', 'list', name, '--json'])).trim()
   // npm prints separate pretty-printed objects, not an array, for multiple publishers.
-  const publishers = output ? JSON.parse(`[${output.replace(/}\s*\n\s*{/g, '},{')}]`).flat() : []
-  if (publishers.some((p: { type: string; repository: string; file: string; environment?: string; permissions?: string[] }) =>
-    p.type === 'github' && p.repository === repo && p.file === 'publish.yml' && !p.environment && p.permissions?.includes('createStagedPackage'))) return
-  dependencies.report('Configuring trusted publishing…')
-  interactiveNpm(['trust', 'github', name, '--repo', repo, '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
+  const publishers: { type: string; repository: string; file: string; environment?: string; permissions?: string[] }[] =
+    output ? JSON.parse(`[${output.replace(/}\s*\n\s*{/g, '},{')}]`).flat() : []
+  return publishers.some(p => p.type === 'github' && p.repository === repo && p.file === 'publish.yml'
+    && !p.environment && p.permissions?.includes('createStagedPackage'))
+}
+
+async function ensureTrust(name: string, dependencies: Dependencies, bootstrap?: Bootstrap) {
+  const { run, interactiveNpm } = dependencies
+  const repo = await githubOrigin(run)
+  const publisher = JSON.stringify({ name, repo, file: 'publish.yml' })
+  const saved = (await run('git', ['config', '--local', '--default', '', '--get', 'jibidi.publisher'])).trim()
+  if (saved === publisher) return
+  // A new package has no prior publisher. Listing trust can itself require interactive 2FA.
+  if (bootstrap || !await hasPublisher(run, name, repo)) {
+    dependencies.report('Configuring trusted publishing…')
+    interactiveNpm(['trust', 'github', name, '--repo', repo, '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
+  }
+  await run('git', ['config', '--local', 'jibidi.publisher', publisher])
 }
 
 async function listStages(run: Run, name: string) {
@@ -355,7 +366,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
       source = await prepareSource(dependencies, head, refs.main)
       if (versions.length === 0 && !bootstrap) bootstrap = await registerPackage(name, version, dependencies)
       if ((await listStages(run, name)).some(stage => stage.version === version)) throw new Error(`${name}@${version} is already staged. No upload attempted.`)
-      await ensureTrust(name, dependencies)
+      await ensureTrust(name, dependencies, bootstrap)
       const id = await dispatch(run, 'prepare', source, version, distTag)
       await requireSuccess(run, id, await waitForWorkflow(id, 'main', source, dependencies))
       sha = (await remoteRefs(run, version)).release
