@@ -4,6 +4,7 @@ import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { releaseBranch } from './release-commit.ts'
 
 const command = (file: string, args: string[], cwd: string, env = process.env) =>
   new Promise<string>((resolve, reject) => {
@@ -65,7 +66,7 @@ export async function stage(dependencies: Dependencies) {
     ? build : await install(publishingManager)
   const { name, version } = dependencies.package
   report(`Staging ${artifact} with ${publishingManager.name}@${publishingManager.version}`)
-  const output = await upload(['--pm-on-fail=ignore', 'stage', 'publish', artifact, '--access', 'public', '--provenance', '--ignore-scripts', '--json', '--reporter=silent'], root)
+  const output = await upload(['--pm-on-fail=ignore', 'stage', 'publish', artifact, '--publish-branch', releaseBranch, '--access', 'public', '--provenance', '--ignore-scripts', '--json', '--reporter=silent'], root)
   const summary: unknown = JSON.parse(output)
   if (summary === null || typeof summary !== 'object' || !(name in summary)) throw new Error(`Missing publish summary for ${name}.`)
   const entry: unknown = summary[name as keyof typeof summary]

@@ -48,7 +48,7 @@ test('old npm prepares the artifact and recent pnpm stages that tarball without 
   assert.deepEqual(f.calls, [
     'npm@10.9.4 install in /project',
     'npm@10.9.4 pack --pack-destination /artifacts in /project',
-    `pnpm@${publishingManager.version} --pm-on-fail=ignore stage publish /artifacts/package.tgz --access public --provenance --ignore-scripts --json --reporter=silent in /project`,
+    `pnpm@${publishingManager.version} --pm-on-fail=ignore stage publish /artifacts/package.tgz --publish-branch jibidi/release --access public --provenance --ignore-scripts --json --reporter=silent in /project`,
   ])
 })
 
@@ -118,7 +118,7 @@ test('install, pack, and artifact-discovery failures prevent upload', async () =
 })
 
 for (const manager of ['npm@10.9.4', 'pnpm@10.20.0', undefined]) {
-  test(`real ${manager ?? 'default pnpm'} builds once while packing, then stages the unchanged artifact`, async t => {
+  test(`real ${manager ?? 'default pnpm'} builds once and stages the unchanged artifact from jibidi/release`, async t => {
     const root = await mkdtemp(join(tmpdir(), 'jibidi-pack-test-'))
     t.after(() => rm(root, { recursive: true, force: true }))
     const artifacts = join(root, 'artifacts')
@@ -136,6 +136,11 @@ fs.writeFileSync('dist/manager.txt', process.env.npm_config_user_agent)
 fs.writeFileSync('dist/version.txt', require('node:child_process').execFileSync('${buildManager(manifest).name}', ['--version']))
 fs.appendFileSync('build-count.txt', 'built\\n')
 `)
+    const git = (...args: string[]) => exec('git', args, { cwd: root })
+    await git('init', '--initial-branch=jibidi/release')
+    await writeFile(join(root, '.gitignore'), 'artifacts/\ntools/\ndist/\nbuild-count.txt\nnode_modules/\npackage-lock.json\npnpm-lock.yaml\n')
+    await git('add', 'package.json', 'build.cjs', '.gitignore')
+    await git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'v1.0.0')
     const uploads: string[][] = []
     await stage({
       package: manifest,
