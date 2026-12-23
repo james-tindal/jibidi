@@ -145,7 +145,7 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
         ? '{"type":"gitlab"}\n\n{"type":"github","repository":"owner/project","file":"publish.yml","permissions":["createStagedPackage"]}' : ''
       if (action === 'stage' && sub === 'list') return JSON.stringify(state.stages)
       if (action === 'stage' && sub === 'publish') {
-        const result = JSON.parse(await command(checkout, process.env.npm_execpath ?? 'npm', [...args, '--offline', '--dry-run']))[name]
+        const result = JSON.parse(await command(checkout, 'npm', [...args, '--offline', '--dry-run']))[name]
         assert.equal(result.version, '0.0.0-bootstrap')
         assert.deepEqual(result.files.map((item: { path: string }) => item.path), ['package.json'])
         state.events.push('bootstrap')
@@ -456,9 +456,11 @@ test('packed npm bin runs through its installed symlink and uses the caller repo
   const f = await fixture(t)
   const root = fileURLToPath(new URL('.', import.meta.url))
   const source = join(f.root, 'source')
-  const excluded = new Set(['.git', 'dist', 'node_modules'].map(name => join(root, name)))
+  const excluded = new Set(['.git', 'dist', 'node_modules', 'test-fixtures/node_modules'].map(name => join(root, name)))
   await cp(root, source, { recursive: true, filter: path => !excluded.has(path) })
-  await symlink(join(root, 'node_modules'), join(source, 'node_modules'), 'junction')
+  for (const path of ['node_modules', 'test-fixtures/node_modules']) {
+    await symlink(join(root, path), join(source, path), 'junction')
+  }
   const { stdout } = await exec('npm', ['pack', '--offline', '--json', '--pack-destination', f.root], { cwd: source })
   const [packed] = JSON.parse(stdout)
   assert.deepEqual(packed.files.map((file: { path: string }) => file.path).sort(), [

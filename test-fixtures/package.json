@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "devDependencies": {
+    "npm-build-fixture": "npm:npm@10.9.4",
+    "pnpm-build-fixture": "npm:pnpm@10.20.0",
+    "pnpm-stage-fixture": "npm:pnpm@12.21.0"
+  }
+}

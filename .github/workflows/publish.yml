@@ -41,9 +41,11 @@ jobs:
 
       - name: Install jibidi
         run: |
-          npm ci
-          npm run build
-          npm install --prefix "$RUNNER_TEMP/jibidi" .
+          npm install --global pnpm
+          pnpm install --frozen-lockfile
+          pnpm run build
+          mkdir -p "$RUNNER_TEMP/jibidi/node_modules"
+          ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/jibidi/node_modules/jibidi"
 
       - name: Prepare release branch and dispatch staging
         if: inputs.phase == 'prepare'

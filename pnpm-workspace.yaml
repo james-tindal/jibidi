@@ -1,0 +1,5 @@
+packages:
+  - test-fixtures
+
+allowBuilds:
+  pnpm@12.21.0: true

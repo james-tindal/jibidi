@@ -119,7 +119,7 @@ fs.appendFileSync('build-count.txt', 'built\\n')
       async install(selected) {
         const fixtureName = selected.name === 'npm' ? 'npm-build-fixture'
           : selected.version === '10.20.0' ? 'pnpm-build-fixture' : 'pnpm-stage-fixture'
-        const directory = fileURLToPath(new URL(`./node_modules/${fixtureName}/`, import.meta.url))
+        const directory = fileURLToPath(new URL(`./test-fixtures/node_modules/${fixtureName}/`, import.meta.url))
         const pkg = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
         assert.equal(pkg.version, selected.version)
         const executable = join(directory, pkg.bin[selected.name])
