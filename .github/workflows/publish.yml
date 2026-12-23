@@ -1,34 +1,41 @@
 name: Publish to npm
+run-name: ${{ inputs.phase }} v${{ inputs.version }}
 
 on:
   workflow_dispatch:
     inputs:
+      phase:
+        required: true
+        type: choice
+        options: [prepare, stage]
       sha:
-        description: Release commit
         required: true
         type: string
+      version:
+        required: true
+        type: string
+      tag:
+        type: string
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  publish:
+  prepare:
+    if: inputs.phase == 'prepare'
+    permissions:
+      contents: write
+      actions: write
     runs-on: ubuntu-latest
-
-    steps:
-      - name: Verify release commit
+    steps: &release
+      - name: Verify workflow source
         env:
-          RELEASE_SHA: ${{ inputs.sha }}
-        run: test "$GITHUB_SHA" = "$RELEASE_SHA"
+          EXPECTED_SHA: ${{ inputs.sha }}
+          EXPECTED_REF: ${{ inputs.phase == 'prepare' && 'refs/heads/main' || 'refs/heads/jibidi/release' }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA" && test "$GITHUB_REF" = "$EXPECTED_REF"
 
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.sha }}
+      - uses: actions/checkout@v5
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
 
@@ -38,27 +45,52 @@ jobs:
           npm run build
           npm install --prefix "$RUNNER_TEMP/jibidi" .
 
-      - name: Stage package with provenance
-        run: node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/stage.js"
+      - name: Prepare release branch and dispatch staging
+        if: inputs.phase == 'prepare'
         env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          DIST_TAG: ${{ inputs.tag }}
+        run: node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/release-commit.js"
+
+      - name: Stage package with provenance
+        if: inputs.phase == 'stage'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
           JIBIDI_STAGE_ID_PATH: ${{ runner.temp }}/jibidi-stage-id
+        run: |
+          test "$(node -p 'require("./package.json").version')" = "$RELEASE_VERSION"
+          node "$RUNNER_TEMP/jibidi/node_modules/jibidi/dist/stage.js"
 
       - name: Save stage ID
+        if: inputs.phase == 'stage'
         uses: actions/upload-artifact@v4
         with:
           name: jibidi-stage-id
           path: ${{ runner.temp }}/jibidi-stage-id
           if-no-files-found: error
 
-  tag:
-    needs: publish
+  stage:
+    if: inputs.phase == 'stage'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps: *release
+
+  promote:
+    needs: stage
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha }}
-
-      - name: Tag staged release
+          fetch-depth: 2
+      - name: Advance main and tag atomically
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          version=$(git show HEAD:package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).version')
-          git push origin "$GITHUB_SHA:refs/tags/v$version"
+          git push --atomic --force-with-lease="refs/heads/main:$(git rev-parse HEAD^)" \
+            --force-with-lease="refs/tags/v$VERSION:" origin \
+            "$GITHUB_SHA:refs/heads/main" "$GITHUB_SHA:refs/tags/v$VERSION"

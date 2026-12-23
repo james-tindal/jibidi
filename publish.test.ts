@@ -1,308 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cp, mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { publish as release, releaseOptions, selectStage, targetVersion, usage } from './publish.ts'
+import { publish, releaseOptions, selectStage, targetVersion, usage } from './publish.ts'
+import { prepareRelease, releaseBranch } from './release-commit.ts'
+import type { Run } from './release-commit.ts'
 
 const exec = promisify(execFile)
-
-type Deps = Parameters<typeof release>[1]
-
-const publish = (command: string, dependencies: Deps) =>
-  release(command.split(' '), dependencies)
-
-// Ref observation for every version these mock tests can touch. Each returns nothing on origin unless overridden.
-function remoteAnswers(branch: string) {
-  const answers: Record<string, string> = {}
-  for (const version of ['1.0.0', '1.0.1', '2.0.0']) {
-    answers[`git ls-remote origin refs/heads/${branch} refs/tags/v${version} refs/tags/v${version}^{}`] = ''
-    answers[`git ls-remote origin refs/tags/v${version} refs/tags/v${version}^{}`] = ''
-  }
-  return answers
-}
-
-function fixture(overrides: Record<string, string | Error> = {}, accepted = true, branch = 'main') {
-  const calls: string[] = []
-  const prompts: string[] = []
-  const reports: string[] = []
-  const approved: string[] = []
-  const answers: Record<string, string | Error> = {
-    'git branch --show-current': branch,
-    'git status --porcelain': '',
-    'gh auth status': '',
-    'gh release view v1.0.1 --json url': new Error('release not found'),
-    'gh release create v1.0.1 --verify-tag --title v1.0.1 --generate-notes --latest': 'https://example.test/releases/v1.0.1',
-    'npm whoami': 'publisher',
-    'git remote get-url origin': 'git@github.com:owner/project.git',
-    'git config --local --default  --get jibidi.bootstrap': '',
-    'npm trust list example-package --json': JSON.stringify({ type: 'github', repository: 'owner/project', file: 'publish.yml', permissions: ['createStagedPackage'] }),
-    'npm view example-package versions --json': '["0.0.0-stage"]',
-    'npm --version': '11.20.0',
-    'git fetch --no-tags origin main': '',
-    'git rev-list --left-right --count origin/main...HEAD': '0 0',
-    'git ls-tree origin/main -- .github/workflows/publish.yml': '100644 blob workflow .github/workflows/publish.yml',
-    'git rev-parse HEAD': 'release-sha',
-    'git rev-parse --path-format=absolute --git-path jibidi-pending-relocation.json': join(tmpdir(), 'jibidi-nonexistent-test-pending-relocation.json'),
-    'git rev-parse --verify release-sha^{commit}': 'release-sha',
-    'git show -s --format=%P%n%B release-sha': 'parent-sha\ninitial',
-    'npm version 1.0.1 --no-git-tag-version': 'v1.0.1',
-    'git add --update': '',
-    'git commit --allow-empty -m v1.0.1': '',
-    [`git push --atomic --force-with-lease=refs/heads/${branch}: origin HEAD:refs/heads/${branch}`]: '',
-    [`gh workflow run publish.yml --ref ${branch} -f sha=release-sha`]: '',
-    [`gh run list --workflow publish.yml --branch ${branch} --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha`]: '[{"databaseId":42,"headSha":"release-sha"}]',
-    'gh run view 42 --json status,conclusion,url,jobs': JSON.stringify({ status: 'completed', conclusion: 'success', url: 'https://example.test/run/42', jobs: [] }),
-    'npm stage list example-package --json': JSON.stringify([
-      { id: 'other-stage', packageName: 'example-package', version: '1.0.0', status: 'staged' },
-      { id: 'release-stage', packageName: 'example-package', version: '1.0.1', status: 'staged' },
-    ]),
-    'git show release-sha:package.json': JSON.stringify({ name: 'example-package', version: '1.0.1' }),
-    ...remoteAnswers(branch),
-    ...overrides,
-  }
-  let version = '1.0.0'
-  const dependencies: Deps = {
-    async run(file: string, args: string[]) {
-      const command = [file, ...args].join(' ')
-      calls.push(command)
-      if (command === 'npm stage list example-package --json' && !calls.some(call => call.startsWith('gh workflow run'))) {
-        return JSON.stringify([{ id: 'older', packageName: 'example-package', version: '0.9.0', status: 'staged' }])
-      }
-      const answer = answers[command]
-      if (answer === undefined) throw new Error(`Unexpected command: ${command}`)
-      if (answer instanceof Error) throw answer
-      if (file === 'npm' && args[0] === 'version') version = args[1]
-      return answer
-    },
-    async confirm(message: string) { prompts.push(message); return accepted },
-    async choose(message: string) { throw new Error(`Unexpected choice: ${message}`) },
-    report(message: string) { reports.push(message) },
-    sleep: async () => {},
-    interactiveNpm(args) { assert.fail(`Unexpected interactive npm command: ${args.join(' ')}`) },
-    approve(id: string) { calls.push(`approve ${id}`); approved.push(id) },
-    async installWorkflow() { calls.push('install workflow') },
-    async stageId(runId) { calls.push(`stage artifact ${runId}`); return 'release-stage' },
-    package: async () => ({ name: 'example-package', version, repository: 'github:owner/project' }),
-  }
-  return { calls, prompts, reports, approved, dependencies, answers }
-}
-
-test('bumps, pushes atomically, follows the exact workflow, then approves only the matching stage', async () => {
-  const f = fixture()
-  let polls = 0
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'gh' && args[1] === 'view' && args.includes('--json') && polls++ === 0) {
-      return JSON.stringify({ status: 'in_progress', jobs: [{ name: 'stage', steps: [{ name: 'Upload', status: 'in_progress' }] }] })
-    }
-    return run(file, args)
-  }
-  await publish('patch', f.dependencies)
-  assert.deepEqual(f.approved, ['release-stage'])
-  assert.equal(f.reports.includes('stage: Upload'), true)
-  assert.ok(f.calls.indexOf('gh workflow run publish.yml --ref main -f sha=release-sha') > f.calls.findIndex(call => call.startsWith('git push')))
-  assert.equal(f.calls.includes('git push --atomic --force-with-lease=refs/heads/main: origin HEAD:refs/heads/main'), true)
-  assert.ok(f.calls.indexOf('npm stage list example-package --json') < f.calls.findIndex(call => call.startsWith('gh workflow run')))
-  assert.ok(f.calls.lastIndexOf('npm stage list example-package --json') > f.calls.indexOf('gh run view 42 --json status,conclusion,url,jobs'))
-})
-
-test('does not approve a stage that does not match the workflow artifact', async () => {
-  const f = fixture()
-  f.dependencies.stageId = async () => 'different-stage'
-  await assert.rejects(publish('patch', f.dependencies), /does not match workflow 42/)
-  assert.deepEqual(f.approved, [])
-})
-
-test('does not approve when the workflow artifact is unavailable', async () => {
-  const f = fixture()
-  f.dependencies.stageId = async () => { throw new Error('artifact unavailable') }
-  await assert.rejects(publish('patch', f.dependencies), /artifact unavailable/)
-  assert.deepEqual(f.approved, [])
-})
-
-test('creates the GitHub release only after npm approval succeeds', async () => {
-  const f = fixture()
-  await publish('patch', f.dependencies)
-  const create = f.calls.findIndex(call => call.startsWith('gh release create'))
-  assert.equal(create > f.calls.indexOf('approve release-stage'), true)
-  assert.equal(f.reports.includes('GitHub release: https://example.test/releases/v1.0.1'), true)
-  const rejected = fixture()
-  rejected.dependencies.approve = () => { throw new Error('2FA failed') }
-  await assert.rejects(publish('patch', rejected.dependencies), /2FA failed/)
-  assert.equal(rejected.calls.some(call => call.startsWith('gh release')), false)
-})
-
-test('GitHub release failure reports npm success and a release-only retry command', async () => {
-  const f = fixture({
-    'gh release create v1.0.1 --verify-tag --title v1.0.1 --generate-notes --latest': new Error('GitHub unavailable'),
-  })
-  await assert.rejects(publish('patch', f.dependencies), error => {
-    assert.match(String(error), /is published on npm/)
-    assert.match(String(error), /GitHub unavailable/)
-    assert.match(String(error), /Retry only the GitHub release:\ngh release create v1.0.1/)
-    return true
-  })
-  assert.deepEqual(f.approved, ['release-stage'])
-  assert.equal(f.calls.filter(call => call.startsWith('npm version')).length, 1)
-})
-
-test('an existing GitHub release is reported and not created again', async () => {
-  const f = fixture({ 'gh release view v1.0.1 --json url': '{"url":"https://example.test/releases/v1.0.1"}' })
-  await publish('patch', f.dependencies)
-  assert.equal(f.calls.some(call => call.startsWith('gh release create')), false)
-  assert.equal(f.reports.includes('GitHub release already exists: https://example.test/releases/v1.0.1'), true)
-  assert.deepEqual(f.approved, ['release-stage'])
-})
-
-test('a stable release under a custom npm tag does not become the latest GitHub release', async () => {
-  const f = fixture({
-    'npm pkg set publishConfig.tag=next': '',
-    'git show release-sha:package.json': JSON.stringify({ name: 'example-package', version: '1.0.1', publishConfig: { tag: 'next' } }),
-    'gh release create v1.0.1 --verify-tag --title v1.0.1 --generate-notes --latest=false': 'release-url',
-  })
-  await publish('patch --tag next', f.dependencies)
-  assert.equal(f.calls.includes('gh release create v1.0.1 --verify-tag --title v1.0.1 --generate-notes --latest=false'), true)
-})
-
-test('requires confirmation of the resolved version before mutation', async () => {
-  const f = fixture({}, false)
-  await assert.rejects(publish('major', f.dependencies), /cancelled/)
-  assert.deepEqual(f.prompts, ['Publish version 2.0.0?'])
-  assert.equal(f.calls.some(call => call.startsWith('npm version') || call.startsWith('git push')), false)
-})
-
-test('a published version never gets a new upload, tag, or push', async () => {
-  for (const versions of ['["1.0.1"]', '"1.0.1"']) {
-    const f = fixture({ 'npm view example-package versions --json': versions })
-    await assert.rejects(publish('patch', f.dependencies), /already published on npm/)
-    assert.deepEqual(f.prompts, [])
-    assert.equal(f.calls.some(call => call.startsWith('npm version') || call.startsWith('git push') || call.startsWith('approve')), false)
-  }
-})
-
-test('real Git: keep the bootstrap until npm confirms the CI release and resume interrupted cleanup', async t => {
-  const f = await localRelease(t)
-  await f.command('npm', ['pkg', 'delete', 'repository'])
-  await f.command('git', ['commit', '-am', 'remove repository metadata'])
-  const run = f.dependencies.run
-  let created = false
-  let trusted = false
-  let published = false
-  let verified = false
-  let rejected = false
-  let attempts = 0
-  let dispatches = 0
-  f.dependencies.run = async (file, args) => {
-    if (file === 'npm' && args[0] === 'view') {
-      if (!created) throw Object.assign(new Error('package not found'), { stdout: '{"error":{"code":"E404"}}' })
-      if (published) {
-        verified = true
-        return '["1.2.4"]'
-      }
-      return '["0.0.0-stage"]'
-    }
-    if (file === 'npm' && args[0] === 'stage' && args[1] === 'publish') {
-      assert.equal(created, false)
-      const preview = JSON.parse(await f.command(process.env.npm_execpath ?? 'npm', [...args, '--offline', '--dry-run']))['example-package']
-      assert.equal(preview.version, '0.0.0-bootstrap')
-      assert.deepEqual(preview.files.map((file: { path: string }) => file.path), ['package.json'])
-      created = true
-      return JSON.stringify({ 'example-package': { stageId: 'temporary' } })
-    }
-    if (file === 'npm' && args[0] === 'stage' && args[1] === 'list') {
-      const entries = published ? [] : JSON.parse(await run(file, args))
-      if (!rejected) entries.push({ id: 'temporary', packageName: 'example-package', version: '0.0.0-bootstrap', status: 'staged' })
-      return JSON.stringify(entries)
-    }
-    if (file === 'npm' && args[0] === 'trust' && !trusted) return ''
-    if (file === 'gh' && args[0] === 'workflow') {
-      assert.ok(trusted && !rejected)
-      dispatches++
-    }
-    return run(file, args)
-  }
-  f.dependencies.interactiveNpm = args => {
-    if (args[0] === 'trust') {
-      assert.ok(created && !trusted)
-      assert.deepEqual(args, ['trust', 'github', 'example-package', '--repo', 'owner/project', '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
-      trusted = true
-      return
-    }
-    assert.ok(verified)
-    assert.deepEqual(f.approved, ['local-release-stage'])
-    assert.deepEqual(args, ['stage', 'reject', 'temporary'])
-    if (++attempts === 1) throw new Error('2FA interrupted')
-    rejected = true
-  }
-  await assert.rejects(publish('patch', f.dependencies), /not confirmed publication/)
-  assert.equal(attempts, 0)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-  assert.deepEqual((await f.dependencies.package()).repository, { type: 'git', url: 'git+https://github.com/owner/project.git' })
-  const sha = await f.command('git', ['rev-parse', 'HEAD'])
-  published = true
-  await assert.rejects(publish('current', f.dependencies), /2FA interrupted/)
-  await publish('current', f.dependencies)
-  assert.ok(rejected)
-  assert.equal(dispatches, 1)
-  assert.equal(await f.command('git', ['rev-parse', 'HEAD']), sha)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-  assert.equal(await f.command('git', ['config', '--local', '--default', '', '--get', 'jibidi.bootstrap']), '\n')
-})
-
-test('local preflight refuses an existing stage for the same version or a malformed listing', async () => {
-  for (const [listing, error] of [
-    ['[{"id":"other","packageName":"example-package","version":"1.0.1"}]', /already staged/],
-    ['{}', /did not return an array/],
-    ['[{"version":"1.0.1"}]', /Unexpected stage list entry/],
-  ] as const) {
-    const f = fixture()
-    const run = f.dependencies.run
-    f.dependencies.run = async (file, args) => file === 'npm' && args[0] === 'stage' ? listing : run(file, args)
-    await assert.rejects(publish('patch', f.dependencies), error)
-    assert.ok(!f.calls.some(call => call.startsWith('gh workflow run')))
-    assert.deepEqual(f.approved, [])
-  }
-})
-
-test('reuses matching stage permission among multiple trusted publishers', async () => {
-  const f = fixture()
-  const key = 'npm trust list example-package --json'
-  f.answers[key] = `{"type":"gitlab"}\n\n${f.answers[key]}`
-  await publish('patch', f.dependencies)
-  assert.deepEqual(f.approved, ['release-stage'])
-})
-
-test('does not bootstrap on authentication or network errors', async () => {
-  for (const error of [
-    Object.assign(new Error('unauthorized'), { stdout: '{"error":{"code":"E401"}}' }),
-    Object.assign(new Error('network failure'), { stdout: '' }),
-    new Error('connection refused'),
-  ]) {
-    const f = fixture({ 'npm view example-package versions --json': error })
-    await assert.rejects(publish('patch', f.dependencies), failure => failure === error)
-    assert.deepEqual(f.prompts, [])
-  }
-})
-
-test('rejects an unexpected registry response instead of assuming the version is available', async () => {
-  const f = fixture({ 'npm view example-package versions --json': '{"unexpected":true}' })
-  await assert.rejects(publish('patch', f.dependencies), /Unexpected npm versions response/)
-  assert.deepEqual(f.prompts, [])
-})
-
-test('an explicit version also requires mutation confirmation and keeps branch warnings', async () => {
-  const f = fixture({}, false)
-  await assert.rejects(publish('1.0.1', f.dependencies), /cancelled/)
-  assert.deepEqual(f.prompts, ['Publish version 1.0.1?'])
-  assert.deepEqual(f.approved, [])
-  const branch = fixture({}, false, 'feature')
-  await assert.rejects(publish('1.0.1', branch.dependencies), /cancelled/)
-  assert.match(branch.prompts[0], /feature, not main/)
-})
+const workflowPath = '.github/workflows/publish.yml'
+const workflow = await readFile(new URL(workflowPath, import.meta.url), 'utf8')
+const promotion = workflow.slice(workflow.indexOf('git push --atomic')).trim()
+type Deps = Parameters<typeof publish>[1]
+type Stage = { id: string; packageName: string; version: string; status: string }
 
 test('parses --tag and rejects missing names, duplicate flags, and extra arguments', () => {
   assert.deepEqual(releaseOptions(['current', '--tag', 'beta']), { versionArgs: ['current'], distTag: 'beta' })
@@ -311,17 +24,14 @@ test('parses --tag and rejects missing names, duplicate flags, and extra argumen
   }
 })
 
-test('rejects prereleases without --tag before any commands', async () => {
-  const f = fixture()
-  await assert.rejects(publish('1.1.0-beta', f.dependencies), /requires --tag/)
-  assert.deepEqual(f.calls, [])
-})
-
-test('resolves exact versions and rejects invalid arguments with usage', () => {
+test('resolves exact versions, bumps and prerelease boundaries', () => {
   assert.equal(targetVersion(['1.0.0'], '1.0.0-pre-provenance'), '1.0.0')
   assert.equal(targetVersion(['1.2.3-rc.1+build.2'], '0.0.0'), '1.2.3-rc.1+build.2')
   assert.equal(targetVersion(['current'], '1.2.3'), '1.2.3')
   assert.equal(targetVersion(['current'], '1.0.0-pre-provenance'), '1.0.0-pre-provenance')
+  assert.equal(targetVersion(['patch'], '1.2.3-rc.1'), '1.2.3')
+  assert.equal(targetVersion(['minor'], '1.2.0-beta'), '1.2.0')
+  assert.equal(targetVersion(['major'], '1.0.0-rc.2'), '1.0.0')
   for (const args of [[], ['exact', '1.0.0'], ['patch', 'extra'], ['1.0'], ['01.0.0'], ['1.0.0-01'], ['unknown']]) {
     assert.throws(() => targetVersion(args, '1.0.0'), error => error instanceof Error && error.message.includes(usage))
   }
@@ -335,799 +45,415 @@ test('rejects ambiguous, missing, malformed, or non-staged entries', () => {
   }
 })
 
-test('does not approve when the successful workflow has no matching stage', async () => {
-  const f = fixture({ 'npm stage list example-package --json': '[]' })
-  await assert.rejects(publish('patch', f.dependencies), /found 0/)
-  assert.deepEqual(f.approved, [])
-})
-
-test('rejects dirty worktrees before authentication or mutation', async () => {
-  const f = fixture({ 'git status --porcelain': ' M package.json' })
-  await assert.rejects(publish('patch', f.dependencies), /Uncommitted changes/)
-  assert.deepEqual(f.calls, ['git branch --show-current', 'git status --porcelain'])
-})
-
-test('rejects detached HEAD', async () => {
-  const f = fixture({ 'git branch --show-current': '' })
-  await assert.rejects(publish('patch', f.dependencies), /Detached HEAD/)
-})
-
-test('rejects missing upstream commits without bumping', async () => {
-  const f = fixture({ 'git rev-list --left-right --count origin/main...HEAD': '2 3' })
-  await assert.rejects(publish('patch', f.dependencies), /missing 2 commits/)
-  assert.equal(f.calls.some(call => call.startsWith('npm version')), false)
-})
-
-test('asks before releasing another branch or including unpushed commits', async () => {
-  const f = fixture({ 'git rev-list --left-right --count origin/main...HEAD': '0 2' }, false, 'feature')
-  await assert.rejects(publish('patch', f.dependencies), /cancelled/)
-  assert.match(f.prompts[0], /feature, not main/)
-  assert.equal(f.calls.some(call => call.startsWith('npm version')), false)
-  const ahead = fixture({ 'git rev-list --left-right --count origin/main...HEAD': '0 2' }, false)
-  await assert.rejects(publish('patch', ahead.dependencies), /cancelled/)
-  assert.match(ahead.prompts[0], /2 commits/)
-})
-
-test('rejects unsupported npm before changing the release', async () => {
-  const f = fixture({ 'npm --version': '11.14.0' })
-  await assert.rejects(publish('patch', f.dependencies), /11.15.0/)
-  assert.equal(f.calls.some(call => call.startsWith('npm version')), false)
-})
-
-test('does not approve after workflow failure and includes diagnostics', async () => {
-  const f = fixture({
-    'gh run view 42 --json status,conclusion,url,jobs': JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'run-url', jobs: [] }),
-    'gh run view 42 --log-failed': 'staging rejected',
-  })
-  await assert.rejects(publish('patch', f.dependencies), /staging rejected/)
-  assert.deepEqual(f.approved, [])
-})
-
-test('times out workflow discovery without approving or pushing again', async () => {
-  const f = fixture({ 'gh run list --workflow publish.yml --branch main --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha': '[]' })
-  await assert.rejects(publish('patch', f.dependencies), /already pushed/)
-  assert.deepEqual(f.approved, [])
-  assert.equal(f.calls.filter(call => call.startsWith('git push')).length, 1)
-})
-
-test('a workflow run for another commit of the same branch is never approved', async () => {
-  const f = fixture({ 'gh run list --workflow publish.yml --branch main --commit release-sha --event workflow_dispatch --limit 20 --json databaseId,headSha': '[{"databaseId":7,"headSha":"other-sha"}]' })
-  await assert.rejects(publish('patch', f.dependencies), /already pushed/)
-  assert.deepEqual(f.approved, [])
-  assert.equal(f.calls.some(call => call.startsWith('gh run view 7')), false)
-})
-
-test('stops immediately when push fails', async () => {
-  const f = fixture({ 'git push --atomic --force-with-lease=refs/heads/main: origin HEAD:refs/heads/main': new Error('push rejected') })
-  await assert.rejects(publish('patch', f.dependencies), /push rejected/)
-  assert.equal(f.calls.some(call => call.startsWith('gh run')), false)
-})
-
-// Scripted candidate and unpushed-commit choices. Each pick is an option index or a substring of the option text.
-function scriptedChoices(picks: (string | number)[]) {
-  const seen: { message: string; options: string[] }[] = []
-  const choose: Deps['choose'] = async (message, options) => {
-    seen.push({ message, options })
-    const pick = picks.shift()
-    if (pick === undefined) throw new Error(`Unexpected choice: ${message}`)
-    if (typeof pick === 'number') return pick
-    const index = options.findIndex(option => option.includes(pick))
-    if (index < 0) throw new Error(`No option matches ${pick}: ${options.join(' | ')}`)
-    return index
-  }
-  return { choose, seen }
-}
-
-async function localRelease(t: { after: (cleanup: () => Promise<void>) => void }) {
-  const root = await mkdtemp(join(tmpdir(), 'publish-integration-'))
+// Separate working copies for the caller and Actions, with a bare repository as GitHub.
+// Only the npm registry and GitHub API are simulated. Execute the workflow's actual promotion command.
+async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, installed = true) {
+  const root = await mkdtemp(join(tmpdir(), 'jibidi-publish-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const checkout = join(root, 'checkout')
-  const remote = join(root, 'remote.git')
-  await mkdir(checkout)
+  const runner = join(root, 'runner')
+  const remote = join(root, 'origin.git')
   const env = {
-    ...process.env,
-    GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_AUTHOR_NAME: 'Release Test',
-    GIT_AUTHOR_EMAIL: 'release@example.test',
-    GIT_COMMITTER_NAME: 'Release Test',
-    GIT_COMMITTER_EMAIL: 'release@example.test',
-    npm_config_git_tag_version: 'true',
-    npm_config_sign_git_tag: 'false',
-    npm_config_commit_hooks: 'false',
+    ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Release Test', GIT_AUTHOR_EMAIL: 'release@example.test',
+    GIT_COMMITTER_NAME: 'Release Test', GIT_COMMITTER_EMAIL: 'release@example.test', npm_config_offline: 'true',
   }
-  const command = async (file: string, args: string[]) =>
-    (await exec(file, args, { cwd: checkout, env })).stdout
-  await command('git', ['init', '--bare', '--initial-branch=main', remote])
-  await command('git', ['init', '--initial-branch=main'])
-  await writeFile(join(checkout, 'package.json'), JSON.stringify({ name: 'example-package', version: '1.2.3', repository: 'github:owner/project' }) + '\n')
-  await mkdir(join(checkout, '.github', 'workflows'), { recursive: true })
-  await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url)))
-  await command('git', ['add', 'package.json', '.github/workflows/publish.yml'])
-  await command('git', ['commit', '-m', 'initial'])
-  await command('git', ['remote', 'add', 'origin', remote])
-  await command('git', ['push', '-u', 'origin', 'main'])
-  const initial = (await command('git', ['rev-parse', 'HEAD'])).trim()
-  const f = fixture()
-  const releases = new Set<string>()
-  let dispatched: string | undefined
-  const fakeRun = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'git' && args[0] === 'remote' && args[1] === 'get-url') return fakeRun(file, args)
-    if (file === 'git' || (file === 'npm' && ['version', 'pkg'].includes(args[0]))) return command(file, args)
-    if (file === 'gh' && args[0] === 'release' && args[1] === 'view') {
-      if (!releases.has(args[2])) throw new Error('release not found')
-      return JSON.stringify({ url: `https://example.test/releases/${args[2]}` })
-    }
-    if (file === 'gh' && args[0] === 'release' && args[1] === 'create') {
-      f.calls.push([file, ...args].join(' '))
-      releases.add(args[2])
-      return 'https://example.test/release'
-    }
-    if (file === 'gh' && args[0] === 'workflow') {
-      dispatched = (await command('git', ['--git-dir', remote, 'rev-parse', 'main'])).trim()
-      assert.deepEqual(args, ['workflow', 'run', 'publish.yml', '--ref', 'main', '-f', `sha=${dispatched}`])
-      assert.equal((await command('git', ['--git-dir', remote, 'tag', '--list', `v${(await f.dependencies.package()).version}`])).trim(), '')
-      f.calls.push([file, ...args].join(' '))
-      return ''
-    }
-    if (file === 'gh' && args[1] === 'list') {
-      assert.equal(args[args.indexOf('--event') + 1], 'workflow_dispatch')
-      assert.equal(args[args.indexOf('--branch') + 1], 'main')
-      if (args[args.indexOf('--commit') + 1] !== dispatched) return '[]'
-      return JSON.stringify([{ databaseId: 42, headSha: dispatched }])
-    }
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'view' && dispatched) {
-      const pkg = await f.dependencies.package()
-      await command('git', ['--git-dir', remote, 'update-ref', `refs/tags/v${pkg.version}`, dispatched])
-    }
-    if (file === 'npm' && args[0] === 'stage') {
-      const pkg = await f.dependencies.package()
-      if (!dispatched) return '[]'
-      return JSON.stringify([{ id: 'local-release-stage', packageName: pkg.name, version: pkg.version, status: 'staged' }])
-    }
-    return fakeRun(file, args)
+  const command = async (cwd: string, file: string, args: string[]) => (await exec(file, args, { cwd, env })).stdout
+  const git = async (...args: string[]) => (await command(checkout, 'git', args)).trim()
+  const origin = (...args: string[]) => git('--git-dir', remote, ...args)
+  const installWorkflow = async () => {
+    await mkdir(join(checkout, '.github/workflows'), { recursive: true })
+    await writeFile(join(checkout, workflowPath), workflow)
   }
-  f.dependencies.stageId = async () => 'local-release-stage'
-  f.dependencies.package = async () => JSON.parse(await readFile(join(checkout, 'package.json'), 'utf8'))
-  f.dependencies.installWorkflow = async () => {
-    await mkdir(join(checkout, '.github', 'workflows'), { recursive: true })
-    await writeFile(join(checkout, '.github', 'workflows', 'publish.yml'), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url)))
+  await mkdir(checkout)
+  await git('init', '--bare', '--initial-branch=main', remote)
+  await git('init', '--initial-branch=main')
+  const name = 'example-package'
+  await writeFile(join(checkout, 'package.json'), JSON.stringify({ name, version: '1.2.3' }) + '\n')
+  if (installed) await installWorkflow()
+  await git('add', '.')
+  await git('commit', '-m', 'initial')
+  await git('remote', 'add', 'origin', remote)
+  await git('push', '-u', 'origin', 'main')
+  const initial = await git('rev-parse', 'HEAD')
+  const state = {
+    versions: ['1.2.3'], stages: [] as Stage[], trusted: true, approvals: [] as string[],
+    events: [] as string[], prompts: [] as string[], reports: [] as string[],
+    base: '', sha: '', version: '', artifact: 'ci-stage', releases: [] as string[],
+    stageFailure: false, promotionFailure: false, approvalFailure: false, rejectFailure: false,
+    releaseFailure: false, publishedVisible: true, race: '', attempt: 1, runSha: '',
+    ready: false, staged: false, promoted: false, stageRuns: 0, prepareRuns: 0,
   }
-  return { ...f, root, checkout, remote, initial, command, releases }
+  const entry = (id: string, version: string): Stage => ({ id, version, packageName: name, status: 'staged' })
+  const promote = async () => {
+    state.events.push('promote')
+    if (state.promotionFailure) return
+    if (state.race === 'main') {
+      const tree = await git('rev-parse', `${state.base}^{tree}`)
+      const other = await git('commit-tree', tree, '-p', state.base, '-m', 'concurrent push')
+      await git('push', 'origin', `${other}:refs/heads/main`)
+    }
+    if (state.race === 'tag') await origin('update-ref', `refs/tags/v${state.version}`, initial)
+    await exec('bash', ['-ec', promotion], { cwd: runner, env: { ...env, GITHUB_SHA: state.sha, VERSION: state.version } })
+    state.promoted = true
+  }
+  const startStage = async (sha: string, version: string) => {
+    assert.equal(sha, await origin('rev-parse', releaseBranch))
+    assert.equal(sha, (await command(runner, 'git', ['rev-parse', 'HEAD'])).trim())
+    assert.ok(state.trusted)
+    state.sha = sha
+    state.version = version
+    state.stageRuns++
+    state.events.push('dispatch stage')
+    state.ready = true
+    return JSON.stringify({ workflow_run_id: 42 })
+  }
+  const dispatch = async (args: string[]) => {
+    const field = (key: string) => args.find(arg => arg.startsWith(`${key}=`))?.slice(key.length + 1) ?? ''
+    const sha = field('inputs[sha]')
+    const version = field('inputs[version]')
+    assert.equal(args[1], 'repos/{owner}/{repo}/actions/workflows/publish.yml/dispatches')
+    if (field('inputs[phase]') === 'stage') {
+      assert.equal(field('ref'), releaseBranch)
+      return startStage(sha, version)
+    }
+    assert.equal(field('ref'), 'main')
+    assert.equal(sha, await origin('rev-parse', 'main'))
+    state.prepareRuns++
+    state.events.push('prepare')
+    state.base = sha
+    await git('clone', remote, runner)
+    await command(runner, 'git', ['checkout', '--detach', sha])
+    const run: Run = async (file, options) => file === 'gh' ? dispatch(options) : command(runner, file, options)
+    await prepareRelease(run, sha, version, 'owner/project', field('inputs[tag]'))
+    return JSON.stringify({ workflow_run_id: 41 })
+  }
+  const run: Run = async (file, args) => {
+    const [action, sub, id] = args
+    if (file === 'git') {
+      if (action === 'remote' && sub === 'get-url') return 'git@github.com:owner/project.git'
+      return command(checkout, file, args)
+    }
+    if (file === 'npm') {
+      if (action === 'whoami') return 'publisher'
+      if (action === '--version') return '11.21.3'
+      if (action === 'view') {
+        if (!state.versions.length) throw Object.assign(new Error('missing'), { stdout: '{"error":{"code":"E404"}}' })
+        return JSON.stringify(state.versions)
+      }
+      if (action === 'trust' && sub === 'list') return state.trusted
+        ? '{"type":"gitlab"}\n\n{"type":"github","repository":"owner/project","file":"publish.yml","permissions":["createStagedPackage"]}' : ''
+      if (action === 'stage' && sub === 'list') return JSON.stringify(state.stages)
+      if (action === 'stage' && sub === 'publish') {
+        const result = JSON.parse(await command(checkout, process.env.npm_execpath ?? 'npm', [...args, '--offline', '--dry-run']))[name]
+        assert.equal(result.version, '0.0.0-bootstrap')
+        assert.deepEqual(result.files.map((item: { path: string }) => item.path), ['package.json'])
+        state.events.push('bootstrap')
+        state.versions.push('0.0.0-stage')
+        state.stages.push(entry('temporary', result.version))
+        return JSON.stringify({ [name]: { stageId: 'temporary' } })
+      }
+    }
+    if (file === 'gh') {
+      if (action === 'auth') return ''
+      if (action === 'api') return dispatch(args)
+      if (action === 'run' && sub === 'list') {
+        assert.ok(args.includes(releaseBranch) && args.includes(state.sha) && args.includes('workflow_dispatch'))
+        return JSON.stringify([{ databaseId: 99, headSha: 'other' }, { databaseId: 42, headSha: state.sha }])
+      }
+      if (action === 'run' && sub === 'rerun') {
+        assert.deepEqual(args, ['run', 'rerun', '42', '--failed'])
+        state.attempt++
+        await promote()
+        return ''
+      }
+      if (action === 'run' && sub === 'view') {
+        if (args.includes('--log-failed')) return 'failed in CI'
+        const preparing = id === '41'
+        if (!preparing && state.ready) {
+          state.ready = false
+          if (!state.stageFailure) {
+            state.events.push('stage')
+            state.staged = true
+            state.stages.push(entry('ci-stage', state.version))
+            await promote()
+          }
+        }
+        return JSON.stringify({
+          headBranch: preparing ? 'main' : releaseBranch, headSha: preparing ? state.base : state.runSha || state.sha,
+          attempt: state.attempt, status: 'completed', conclusion: preparing || state.promoted ? 'success' : 'failure',
+          jobs: [{ name: state.staged ? 'promote' : 'stage', conclusion: state.promoted ? 'success' : 'failure', steps: [] }],
+          url: `https://example.test/${id}`,
+        })
+      }
+      if (action === 'release' && sub === 'view') {
+        if (!state.releases.length) throw new Error('release not found')
+        return JSON.stringify({ url: 'https://example.test/release' })
+      }
+      if (action === 'release' && sub === 'create') {
+        assert.ok(state.versions.includes(id.slice(1)))
+        if (state.releaseFailure) throw new Error('GitHub unavailable')
+        state.events.push('release')
+        state.releases.push(args.join(' '))
+        return 'https://example.test/release'
+      }
+    }
+    throw new Error(`Unexpected command: ${file} ${args.join(' ')}`)
+  }
+  const dependencies: Deps = {
+    run, installWorkflow,
+    package: async () => JSON.parse(await readFile(join(checkout, 'package.json'), 'utf8')),
+    async confirm(message) { state.prompts.push(message); return true },
+    report(message) { state.reports.push(message) },
+    async sleep() {},
+    async stageId(id) { assert.equal(id, 42); return state.artifact },
+    interactiveNpm(args) {
+      if (args[0] === 'trust') {
+        assert.deepEqual(args, ['trust', 'github', name, '--repo', 'owner/project', '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
+        state.events.push('trust')
+        state.trusted = true
+        return
+      }
+      if (args[1] === 'reject') {
+        assert.deepEqual(args, ['stage', 'reject', 'temporary'])
+        assert.ok(state.versions.includes(state.version))
+        if (state.rejectFailure) throw new Error('rejection interrupted')
+        state.events.push('reject bootstrap')
+      } else {
+        assert.deepEqual(args, ['stage', 'approve', 'ci-stage'])
+        assert.ok(state.promoted)
+        if (state.approvalFailure) throw new Error('approval interrupted')
+        state.events.push('approve')
+        state.approvals.push(args[2])
+        if (state.publishedVisible) state.versions.push(state.version)
+      }
+      state.stages = state.stages.filter(stage => stage.id !== args[2])
+    },
+  }
+  const release = (...args: string[]) => publish(args, dependencies)
+  return { root, checkout, git, origin, initial, state, entry, dependencies, run, release }
 }
 
-async function commitFile(f: Awaited<ReturnType<typeof localRelease>>, name: string, message: string) {
-  await writeFile(join(f.checkout, name), `${message}\n`)
-  await f.command('git', ['add', name])
-  await f.command('git', ['commit', '-m', message])
-  return (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-}
-
-for (const [bump, expected] of [['major', '2.0.0'], ['minor', '1.3.0'], ['patch', '1.2.4'], ['1.0.0', '1.0.0'], ['1.2.3', '1.2.3'], ['current', '1.2.3'], ['1.3.0-beta --tag beta', '1.3.0-beta']]) {
-  test(`real Git and npm version: ${bump} creates and pushes the matching release commit and tag`, async t => {
-    const f = await localRelease(t)
-    await publish(bump, f.dependencies)
-    assert.equal(f.prompts.at(-1), `Publish version ${expected}?`)
-    const head = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-    assert.equal((await f.dependencies.package()).version, expected)
-    assert.equal((await f.command('git', ['log', '-1', '--format=%s'])).trim(), `v${expected}`)
-    assert.equal((await f.command('git', ['rev-parse', 'HEAD^'])).trim(), f.initial)
-    assert.equal((await f.command('git', ['tag', '--list'])).trim(), '')
-    assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/heads/main'])).trim(), head)
-    assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', `v${expected}^{commit}`])).trim(), head)
-    assert.equal((await f.command('git', ['status', '--porcelain'])).trim(), '')
-    const committed = JSON.parse(await f.command('git', ['--git-dir', f.remote, 'show', `v${expected}:package.json`]))
-    assert.equal(committed.publishConfig?.tag, bump.includes('--tag') ? 'beta' : undefined)
-    assert.deepEqual(f.approved, ['local-release-stage'])
-    const releaseCall = f.calls.find(call => call.startsWith('gh release create'))
-    assert.equal(releaseCall, `gh release create v${expected} --verify-tag --title v${expected} --generate-notes ${expected.includes('-') ? '--prerelease --latest=false' : '--latest'}`)
+for (const [args, expected] of [
+  [['major'], '2.0.0'], [['minor'], '1.3.0'], [['patch'], '1.2.4'], [['2.0.1'], '2.0.1'],
+  [['current'], '1.2.3'], [['1.3.0-beta', '--tag', 'beta'], '1.3.0-beta'], [['patch', '--tag', 'next'], '1.2.4'],
+] as const) {
+  test(`real Git: ${args.join(' ')} stages the exact CI commit, promotes it and fast-forwards locally`, async t => {
+    const f = await fixture(t)
+    f.state.versions = ['1.2.2']
+    await f.release(...args)
+    const { sha } = f.state
+    assert.equal(await f.origin('rev-parse', 'main'), sha)
+    assert.equal(await f.origin('rev-parse', `v${expected}`), sha)
+    assert.equal(await f.origin('branch', '--list', releaseBranch), '')
+    assert.equal(await f.git('rev-parse', 'HEAD'), sha)
+    assert.equal(await f.git('rev-parse', 'HEAD^'), f.initial)
+    assert.equal(await f.git('status', '--porcelain'), '')
+    assert.equal(await f.git('log', '-1', '--format=%s'), `v${expected}`)
+    assert.deepEqual(f.state.events, ['prepare', 'dispatch stage', 'stage', 'promote', 'approve', 'release'])
+    assert.equal((await f.dependencies.package()).publishConfig?.tag, args.slice(2)[0])
+    assert.equal(f.state.releases[0], `release create v${expected} --verify-tag --title v${expected} --generate-notes ${expected.includes('-') ? '--prerelease ' : ''}--latest${args.length > 1 ? '=false' : ''}`)
   })
 }
 
-async function pushUnstagedRelease(f: Awaited<ReturnType<typeof localRelease>>) {
-  await f.command('npm', ['version', '1.2.4', '--no-git-tag-version'])
-  await f.command('git', ['commit', '-am', 'v1.2.4'])
-  await f.command('git', ['push', 'origin', 'main'])
-  f.dependencies.choose = scriptedChoices(['origin/main', 0]).choose
+test('first publication preserves the bootstrap until registry confirmation and resumes interrupted cleanup', async t => {
+  const f = await fixture(t, false)
+  f.state.versions = []
+  f.state.trusted = false
+  f.state.publishedVisible = false
+  await assert.rejects(f.release('major'), /not confirmed publication/)
+  assert.deepEqual(f.state.events, ['bootstrap', 'trust', 'prepare', 'dispatch stage', 'stage', 'promote', 'approve'])
+  assert.equal(await f.git('log', '-1', '--format=%s'), 'add npm staging workflow')
+  assert.equal((await f.dependencies.package()).version, '1.2.3')
+  assert.equal(f.state.stages[0].id, 'temporary')
+  assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
+  f.state.versions.push('2.0.0')
+  f.state.rejectFailure = true
+  await assert.rejects(f.release('current'), /rejection interrupted/)
+  f.state.rejectFailure = false
+  await f.release('current')
+  assert.deepEqual(f.state.events.slice(-2), ['reject bootstrap', 'release'])
+  assert.equal(f.state.prepareRuns, 1)
+  assert.equal(f.state.stageRuns, 1)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
+  assert.equal(await f.git('config', '--local', '--default', '', '--get', 'jibidi.bootstrap'), '')
+  assert.equal(await f.git('rev-parse', 'HEAD'), f.state.sha)
+})
+
+test('failed staging leaves main and the tag untouched; current retries against the prepared SHA', async t => {
+  const f = await fixture(t)
+  f.state.stageFailure = true
+  await assert.rejects(f.release('patch'), /failed in CI/)
+  assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.equal(await f.origin('tag', '--list'), '')
+  assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
+  f.state.stageFailure = false
+  await f.release('current')
+  assert.equal(f.state.prepareRuns, 1)
+  assert.equal(f.state.stageRuns, 2)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
+})
+
+for (const race of ['main', 'tag']) {
+  test(`actual workflow push: a competing ${race} update prevents both promotion and approval`, async t => {
+    const f = await fixture(t)
+    f.state.race = race
+    await assert.rejects(f.release('patch'), /stale info|rejected|atomic push failed/)
+    assert.deepEqual(f.state.approvals, [])
+    assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
+    if (race === 'main') {
+      assert.equal(await f.origin('log', '-1', '--format=%s', 'main'), 'concurrent push')
+      assert.equal(await f.origin('tag', '--list'), '')
+    } else {
+      assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+      assert.equal(await f.origin('rev-parse', 'v1.2.4'), f.initial)
+    }
+  })
 }
 
-test('real Git: an unpushed release is continued and moved to HEAD with leases, preserving later work', async t => {
-  const f = await localRelease(t)
-  await f.command('npm', ['install', '--package-lock-only', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'])
-  await f.command('git', ['add', 'package-lock.json'])
-  await f.command('git', ['commit', '-m', 'add lockfile'])
-  await f.command('git', ['push', 'origin', 'main'])
-  await pushUnstagedRelease(f)
-  const oldRelease = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const beforeCount = (await f.command('git', ['rev-list', '--count', 'HEAD'])).trim()
-  f.prompts.length = 0
-  f.approved.length = 0
-  let bumps = 0
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'npm' && args[0] === 'version') bumps++
-    return run(file, args)
-  }
-  const choices = scriptedChoices(['origin/main', 0])
-  f.dependencies.choose = choices.choose
-  await publish('patch', f.dependencies)
-  const head = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  assert.notEqual(head, oldRelease)
-  assert.equal(bumps, 0)
-  assert.equal((await f.dependencies.package()).version, '1.2.4')
-  assert.equal((await f.command('git', ['log', '-1', '--format=%s'])).trim(), 'v1.2.4')
-  assert.equal((await f.command('git', ['log', '-1', '--format=%s', 'HEAD^'])).trim(), 'fix the build')
-  assert.equal((await f.command('git', ['rev-list', '--count', 'HEAD'])).trim(), beforeCount)
-  assert.equal(JSON.parse(await f.command('git', ['show', 'HEAD^:package.json'])).version, '1.2.3')
-  assert.equal(JSON.parse(await f.command('git', ['show', 'HEAD:package-lock.json'])).version, '1.2.4')
-  assert.equal(await f.command('git', ['show', 'HEAD^:fix.txt']), 'fix the build\n')
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), head)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.4^{commit}'])).trim(), head)
-  assert.match(f.prompts[0], /Continue unpublished version 1.2.4 instead of creating version 1.2.5/)
-  assert.match(f.prompts[1], /Publish v1.2.4 at the new HEAD\? This will:\n- Rewrite local main: move release commit .* to the top/)
-  assert.match(f.prompts[1], /Force-push origin\/main from .* to the new HEAD/)
-  assert.equal(choices.seen[0].message.includes('Several commits match v1.2.4'), true)
-  assert.equal((await f.command('git', ['status', '--porcelain'])).trim(), '')
-  assert.deepEqual(f.approved, ['local-release-stage'])
+test('failed promotion retries only that job and only for a matching stage ID', async t => {
+  const f = await fixture(t)
+  f.state.promotionFailure = true
+  f.state.artifact = 'wrong'
+  await assert.rejects(f.release('patch'), /No matching workflow artifact/)
+  assert.deepEqual(f.state.approvals, [])
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  f.state.artifact = 'ci-stage'
+  f.state.promotionFailure = false
+  await f.release('current')
+  assert.equal(f.state.attempt, 2)
+  assert.equal(f.state.stageRuns, 1)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
 
-test('real Git: a remote race prevents a relocation push before staging', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'git' && args[0] === 'push' && args.some(arg => arg.startsWith('--force-with-lease='))) {
-      await f.command('git', ['--git-dir', f.remote, 'update-ref', 'refs/heads/main', f.initial])
-    }
-    return run(file, args)
-  }
-  await assert.rejects(publish('current', f.dependencies), /stale info|rejected/)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), f.initial)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'tag', '--list'])).trim(), '')
+test('interrupted approval resumes without changing history, staging again or repeating the bump', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  assert.equal(await f.origin('rev-parse', 'v1.2.4'), f.state.sha)
+  assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
+  await assert.rejects(f.release('3.0.0'), /pending release/)
+  f.state.approvalFailure = false
+  await f.release('patch')
+  assert.equal(f.state.prepareRuns, 1)
+  assert.equal(f.state.stageRuns, 1)
+  assert.equal(await f.git('rev-parse', 'HEAD'), f.state.sha)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
 
-test('real Git: retries a rejected push after relocating a release', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  const oldRemote = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  let reject = true
-  f.dependencies.run = async (file, args) => {
-    if (reject && file === 'git' && args[0] === 'push' && args.some(arg => arg.startsWith('--force-with-lease='))) {
-      reject = false
-      throw new Error('push rejected')
-    }
-    return run(file, args)
-  }
-  await assert.rejects(publish('current', f.dependencies), /push rejected/)
-  const relocated = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  assert.notEqual(relocated, oldRemote)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), oldRemote)
-  f.dependencies.choose = scriptedChoices(['origin/main', 0]).choose
-  await publish('current', f.dependencies)
-  const final = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), final)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.4^{commit}'])).trim(), final)
+test('a rejected stage can be staged again without replacing the existing release tag', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  const tag = await f.origin('rev-parse', 'v1.2.4')
+  f.state.stages = []
+  f.state.approvalFailure = false
+  await f.release('current')
+  assert.equal(f.state.stageRuns, 2)
+  assert.equal(await f.origin('rev-parse', 'v1.2.4'), tag)
 })
 
-test('real Git: refuses relocation retry when the remote changes', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  const original = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'git' && args[0] === 'push' && args.some(arg => arg.startsWith('--force-with-lease='))) throw new Error('push rejected')
-    return run(file, args)
-  }
-  await assert.rejects(publish('current', f.dependencies), /push rejected/)
-  const other = join(f.root, 'other')
-  await f.command('git', ['clone', f.remote, other])
-  await writeFile(join(other, 'remote.txt'), 'remote change\n')
-  await f.command('git', ['-C', other, 'add', 'remote.txt'])
-  await f.command('git', ['-C', other, 'commit', '-m', 'remote change'])
-  await f.command('git', ['-C', other, 'push', 'origin', 'main'])
-  const changed = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  assert.notEqual(changed, original)
-  await assert.rejects(publish('current', f.dependencies), /missing .* commits from origin\/main/)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), changed)
+test('a run for the wrong commit is never approved', async t => {
+  const f = await fixture(t)
+  f.state.runSha = 'wrong'
+  await assert.rejects(f.release('patch'), /does not identify/)
+  assert.deepEqual(f.state.approvals, [])
 })
 
-test('real Git: completes local relocation after an interrupted successful push', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  let interrupted = false
-  f.dependencies.run = async (file, args) => {
-    if (!interrupted && file === 'git' && args[0] === 'update-ref' && args[1] === 'refs/heads/main') {
-      interrupted = true
-      throw new Error('interrupted local update')
-    }
-    return run(file, args)
-  }
-  await assert.rejects(publish('current', f.dependencies), /interrupted local update/)
-  const remote = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  assert.notEqual((await f.command('git', ['rev-parse', 'HEAD'])).trim(), remote)
-  await publish('current', f.dependencies)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), remote)
-  assert.equal((await f.command('git', ['tag', '--list'])).trim(), '')
+test('missing artifact and mismatched stage ID both prevent approval', async t => {
+  const f = await fixture(t)
+  const download = f.dependencies.stageId
+  f.dependencies.stageId = async () => { throw new Error('artifact unavailable') }
+  await assert.rejects(f.release('patch'), /artifact unavailable/)
+  f.dependencies.stageId = download
+  f.state.artifact = 'different'
+  await assert.rejects(f.release('current'), /No matching workflow artifact/)
+  assert.deepEqual(f.state.approvals, [])
 })
 
-test('real Git: resumes a prepared release interrupted before the push', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  let interrupted = false
-  let unavailable = false
-  f.dependencies.run = async (file, args) => {
-    if (!interrupted && file === 'git' && args[0] === 'push' && args.includes('--atomic')) {
-      interrupted = true
-      unavailable = true
-      throw new Error('interrupted push')
-    }
-    if (unavailable && file === 'git' && args[0] === 'ls-remote') {
-      unavailable = false
-      throw new Error('remote unavailable')
-    }
-    return run(file, args)
+test('refuses approval if the remote tag changed after staging', async t => {
+  const f = await fixture(t)
+  f.dependencies.stageId = async () => {
+    await f.origin('update-ref', 'refs/tags/v1.2.4', f.initial)
+    return 'ci-stage'
   }
-  await assert.rejects(publish('current', f.dependencies), /remote unavailable/)
-  await publish('current', f.dependencies)
-  const remote = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), remote)
-  assert.equal((await f.command('git', ['tag', '--list'])).trim(), '')
+  await assert.rejects(f.release('patch'), /must both identify/)
+  assert.deepEqual(f.state.approvals, [])
 })
 
-test('real Git: refuses a prepared push when HEAD changes during confirmation', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  let interrupted = false
-  let unavailable = false
-  f.dependencies.run = async (file, args) => {
-    if (!interrupted && file === 'git' && args[0] === 'push' && args.includes('--atomic')) {
-      interrupted = true
-      unavailable = true
-      throw new Error('interrupted push')
-    }
-    if (unavailable && file === 'git' && args[0] === 'ls-remote') {
-      unavailable = false
-      throw new Error('remote unavailable')
-    }
-    return run(file, args)
-  }
-  await assert.rejects(publish('current', f.dependencies), /remote unavailable/)
-  const remote = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  f.dependencies.confirm = async () => {
-    await commitFile(f, 'later.txt', 'more work')
-    return true
-  }
-  await assert.rejects(publish('current', f.dependencies), /changed during confirmation/)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), remote)
+test('published release recovery never re-stages or recreates a missing tag', async t => {
+  const f = await fixture(t)
+  f.state.releaseFailure = true
+  await assert.rejects(f.release('patch'), /Retry only the GitHub release:\ngh release create v1.2.4/)
+  f.state.releaseFailure = false
+  await f.release('current')
+  await f.release('current')
+  assert.equal(f.state.releases.length, 1)
+  await f.origin('update-ref', '-d', 'refs/tags/v1.2.4')
+  await assert.rejects(f.release('current'), /already published.*not on origin/)
+  assert.equal(f.state.stageRuns, 1)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
 
-test('real Git: repeating patch asks to resume the pending release', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  let interrupted = false
-  f.dependencies.run = async (file, args) => {
-    if (!interrupted && file === 'git' && args[0] === 'update-ref' && args[1] === 'refs/heads/main') {
-      interrupted = true
-      throw new Error('interrupted local update')
-    }
-    return run(file, args)
+test('local preflight refuses an existing stage, malformed listing, and an unrelated remote tag', async t => {
+  const f = await fixture(t)
+  f.state.stages.push(f.entry('unknown', '1.2.4'))
+  await assert.rejects(f.release('patch'), /already staged/)
+  for (const listing of ['{}', '[{"version":"1.2.4"}]']) {
+    f.dependencies.run = async (file, args) => file === 'npm' && args[0] === 'stage' ? listing : f.run(file, args)
+    await assert.rejects(f.release('patch'), /stage list/)
   }
-  await assert.rejects(publish('current', f.dependencies), /interrupted local update/)
-  f.prompts.length = 0
-  await publish('patch', f.dependencies)
-  assert.match(f.prompts[0], /Continue.*1\.2\.4.*1\.2\.5/)
-  const remote = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim()
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), remote)
+  await f.origin('update-ref', 'refs/tags/v1.2.4', f.initial)
+  await assert.rejects(f.release('patch'), /already identifies/)
+  assert.deepEqual(f.state.events, [])
 })
 
-test('real Git: a pending release is not resumed when a different version is requested', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const run = f.dependencies.run
-  let interrupted = false
-  f.dependencies.run = async (file, args) => {
-    if (!interrupted && file === 'git' && args[0] === 'update-ref' && args[1] === 'refs/heads/main') {
-      interrupted = true
-      throw new Error('interrupted local update')
+test('does not bootstrap on authentication, network or malformed registry responses', async t => {
+  const f = await fixture(t)
+  for (const failure of [Object.assign(new Error('unauthorized'), { stdout: '{"error":{"code":"E401"}}' }), Object.assign(new Error('network'), { stdout: '' }), new Error('offline')]) {
+    f.dependencies.run = async (file, args) => {
+      if (file === 'npm' && args[0] === 'view') throw failure
+      return f.run(file, args)
     }
-    return run(file, args)
+    await assert.rejects(f.release('patch'), error => error === failure)
   }
-  await assert.rejects(publish('current', f.dependencies), /interrupted local update/)
-  const before = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  await assert.rejects(publish('2.0.0', f.dependencies), /1\.2\.4.*pending/i)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), before)
+  f.dependencies.run = async (file, args) => file === 'npm' && args[0] === 'view' ? '{}' : f.run(file, args)
+  await assert.rejects(f.release('patch'), /Unexpected npm versions response/)
+  assert.deepEqual(f.state.events, [])
 })
 
-test('real Git: retrying current reuses an empty release commit at HEAD', async t => {
-  const f = await localRelease(t)
-  await f.command('git', ['commit', '--allow-empty', '-m', 'v1.2.3'])
-  await f.command('git', ['push', 'origin', 'main'])
-  const sha = await f.command('git', ['rev-parse', 'HEAD'])
-  await publish('current', f.dependencies)
-  assert.equal(await f.command('git', ['rev-parse', 'HEAD']), sha)
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.3']), sha)
-})
-
-test('real Git: retrying current moves the empty release commit above a fix', async t => {
-  const f = await localRelease(t)
-  await f.command('git', ['commit', '--allow-empty', '-m', 'v1.2.3'])
-  await f.command('git', ['push', 'origin', 'main'])
-  await commitFile(f, 'fix.txt', 'fix the build')
-  f.dependencies.choose = scriptedChoices(['origin/main', 0]).choose
-  await publish('current', f.dependencies)
-  assert.equal(await f.command('git', ['log', '--format=%s', '-3']), 'v1.2.3\nfix the build\ninitial\n')
-  assert.equal(await f.command('git', ['diff', 'HEAD^', 'HEAD']), '')
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.3']), await f.command('git', ['rev-parse', 'HEAD']))
-})
-
-test('real Git: a failed dispatch leaves the release commit untagged and retryable', async t => {
-  const f = await localRelease(t)
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'gh' && args[0] === 'workflow') throw new Error('dispatch failed')
-    return run(file, args)
-  }
-  await assert.rejects(publish('patch', f.dependencies), /dispatch failed/)
-  const sha = await f.command('git', ['rev-parse', 'HEAD'])
-  assert.equal(await f.command('git', ['tag', '--list']), '')
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'tag', '--list']), '')
-  f.dependencies.run = run
-  await publish('current', f.dependencies)
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'v1.2.4']), sha)
-})
-
-test('real Git: an unchanged release commit reruns its failed action after confirmation, without another version commit', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const before = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const run = f.dependencies.run
-  let rerun = false
-  f.dependencies.run = async (file, args) => {
-    if (file === 'npm' && args[0] === 'stage' && !rerun) return '[]'
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'view' && args.includes('--json') && !rerun) {
-      return JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'failed-run', jobs: [] })
-    }
-    if (file === 'gh' && args[0] === 'api') return rerun ? '2' : '1'
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'rerun') { rerun = true; return '' }
-    return run(file, args)
-  }
-  f.prompts.length = 0
-  await publish('current', f.dependencies)
-  assert.equal(rerun, true)
-  assert.equal(f.calls.filter(call => call.startsWith('gh workflow run')).length, 1)
-  assert.match(f.prompts[0], /Rerun failed publish action 42 for v1.2.4 at /)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), before)
-  assert.equal((await f.dependencies.package()).version, '1.2.4')
-})
-
-test('real Git: retry checks npm once after the matching workflow finishes', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  f.approved.length = 0
-  const run = f.dependencies.run
-  let polls = 0
-  let lookups = 0
-  f.dependencies.run = async (file, args) => {
-    if (file === 'npm' && args[0] === 'stage') {
-      assert.equal(polls, 2)
-      lookups++
-    }
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'view' && ++polls === 1) {
-      return JSON.stringify({ status: 'in_progress', jobs: [] })
-    }
-    if (file === 'gh' && args[0] === 'workflow') assert.fail('Existing run already staged the package')
-    return run(file, args)
-  }
-  await publish('current', f.dependencies)
-  assert.equal(lookups, 1)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('real Git: after rejection, dispatches once and waits for a new run before approval', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const sha = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const run = f.dependencies.run
-  f.approved.length = 0
-  let dispatches = 0
-  let polls = 0
-  let staged = false
-  f.dependencies.run = async (file, args) => {
-    if (file === 'npm' && args[0] === 'stage') {
-      return JSON.stringify(staged ? [{ packageName: 'example-package', version: '1.2.4', status: 'staged', id: 'replacement' }] : [])
-    }
-    if (file === 'gh' && args[0] === 'workflow') {
-      assert.deepEqual(args, ['workflow', 'run', 'publish.yml', '--ref', 'main', '-f', `sha=${sha}`])
-      dispatches++
-      return ''
-    }
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'list') {
-      const ids = dispatches && ++polls > 1 ? [43, 42, 41] : [42, 41]
-      return JSON.stringify(ids.map(databaseId => ({ databaseId, headSha: sha })))
-    }
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'view') {
-      assert.equal(args[2], dispatches ? '43' : '42')
-      staged = args[2] === '43'
-      return JSON.stringify({ status: 'completed', conclusion: 'success', url: 'run-url', jobs: [] })
-    }
-    return run(file, args)
-  }
-  f.dependencies.stageId = async id => {
-    assert.equal(id, 43)
-    return 'replacement'
-  }
-  await publish('current', f.dependencies)
-  assert.equal(dispatches, 1)
-  assert.deepEqual(f.approved, ['replacement'])
-})
-
-test('real Git: retries only the failed tag job for a verified npm stage', async t => {
-  const f = await localRelease(t)
-  const run = f.dependencies.run
-  let rerun = false
-  f.dependencies.run = async (file, args) => {
-    if (file === 'gh' && args[1] === 'list' && args.includes('--status')) return '[]'
-    if (file === 'gh' && args[1] === 'view' && !rerun) {
-      if (args.includes('--log-failed')) return 'tag push rejected'
-      return JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'failed-run', jobs: [
-        { name: 'tag', steps: [{ name: 'Tag staged release', status: 'completed', conclusion: 'failure' }] },
-      ] })
-    }
-    if (file === 'gh' && args[0] === 'api') return rerun ? '2' : '1'
-    if (file === 'gh' && args[1] === 'rerun') {
-      assert.deepEqual(args, ['run', 'rerun', '42', '--failed'])
-      rerun = true
-      return ''
-    }
-    return run(file, args)
-  }
-  await assert.rejects(publish('patch', f.dependencies), /tag push rejected/)
-  const stageId = f.dependencies.stageId
-  f.dependencies.stageId = async () => 'another-stage'
-  await assert.rejects(publish('current', f.dependencies), /No workflow .* identifies staged/)
-  assert.equal(rerun, false)
-  assert.deepEqual(f.approved, [])
-  f.dependencies.stageId = stageId
-  await publish('current', f.dependencies)
-  assert.equal(rerun, true)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('real Git: resumes an existing stage from its matching workflow artifact', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const sha = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'list' && args.includes('--status')) {
-      return JSON.stringify([{ databaseId: 43, headSha: sha }, { databaseId: 42, headSha: sha }])
-    }
-    return run(file, args)
-  }
-  f.dependencies.stageId = async id => id === 42 ? 'local-release-stage' : 'another-stage'
-  f.approved.length = 0
-  await publish('current', f.dependencies)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('real Git: refuses an existing stage without a matching workflow artifact', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'list' && args.includes('--status')) return '[]'
-    return run(file, args)
-  }
-  f.approved.length = 0
-  await assert.rejects(publish('current', f.dependencies), /No workflow .* identifies staged/)
-  assert.deepEqual(f.approved, [])
-})
-
-test('real Git: declining relocation leaves history untagged and unchanged', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const head = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
+test('validation and cancellation leave both repositories unchanged', async t => {
+  const f = await fixture(t)
+  await assert.rejects(f.release('1.3.0-beta'), /requires --tag/)
+  f.dependencies.run = async (file, args) => file === 'npm' && args[0] === '--version' ? '11.14.0' : f.run(file, args)
+  await assert.rejects(f.release('patch'), /npm 11.15/)
+  f.dependencies.run = f.run
   f.dependencies.confirm = async () => false
-  await assert.rejects(publish('current', f.dependencies), /cancelled/)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), head)
-  assert.equal(await f.command('git', ['tag', '--list']), '')
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'tag', '--list']), '')
+  await assert.rejects(f.release('patch'), /cancelled/)
+  await f.git('checkout', '--detach')
+  await assert.rejects(f.release('patch'), /Detached HEAD/)
+  await f.git('checkout', '-b', 'feature')
+  await assert.rejects(f.release('patch'), /Switch to main/)
+  await f.git('checkout', 'main')
+  await writeFile(join(f.checkout, 'dirty'), 'unfinished')
+  await assert.rejects(f.release('patch'), /Uncommitted changes/)
+  assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.deepEqual(f.state.events, [])
 })
 
-test('real Git: cancelling the candidate choice changes nothing', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const tag = await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4'])
-  await commitFile(f, 'fix.txt', 'fix the build')
-  const head = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  f.prompts.length = 0
-  f.dependencies.choose = async () => undefined
-  await assert.rejects(publish('current', f.dependencies), /cancelled/)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), head)
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4']), tag)
-  assert.equal(f.prompts.length, 0)
-})
-
-test('real Git: a local tag that disagrees with origin is ignored and left untouched', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const released = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const unpushed = await commitFile(f, 'fix.txt', 'fix the build')
-  await f.command('git', ['tag', '--force', '-a', 'v1.2.4', '-m', 'v1.2.4'])
-  f.prompts.length = 0
-  f.approved.length = 0
-  const choices = scriptedChoices(['origin tag', 'without pushing'])
-  f.dependencies.choose = choices.choose
-  await publish('current', f.dependencies)
-  assert.equal((await f.command('git', ['rev-parse', 'refs/tags/v1.2.4^{commit}'])).trim(), unpushed)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4^{commit}'])).trim(), released)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), released)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), unpushed)
-  assert.deepEqual(f.prompts, [])
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('real Git: an existing tagged commit is published without pushing unrelated commits', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const released = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const unpushed = await commitFile(f, 'fix.txt', 'fix the build')
-  f.prompts.length = 0
-  f.approved.length = 0
-  const run = f.dependencies.run
-  const pushes: string[] = []
-  f.dependencies.run = async (file, args) => {
-    if (file === 'git' && args[0] === 'push') pushes.push(args.join(' '))
-    return run(file, args)
-  }
-  f.dependencies.choose = scriptedChoices(['origin tag', 'without pushing']).choose
-  await publish('current', f.dependencies)
-  assert.deepEqual(pushes, [])
-  assert.deepEqual(f.prompts, [])
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), released)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), unpushed)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('real Git: dispatches the untagged release without pushing unrelated commits', async t => {
-  const f = await localRelease(t)
-  await pushUnstagedRelease(f)
-  const released = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const unpushed = await commitFile(f, 'fix.txt', 'fix the build')
-  f.prompts.length = 0
-  f.approved.length = 0
-  f.dependencies.choose = scriptedChoices(['origin/main', 'without pushing']).choose
-  await publish('current', f.dependencies)
-  assert.equal(await f.command('git', ['tag', '--list']), '')
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4^{commit}'])).trim(), released)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), released)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), unpushed)
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('real Git: a published version only finishes its missing GitHub release without moving tags or uploading', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const tag = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4'])).trim()
-  f.releases.clear()
-  f.answers['npm view example-package versions --json'] = JSON.stringify(['1.2.3', '1.2.4'])
-  f.prompts.length = 0
-  f.approved.length = 0
-  const start = f.calls.length
-  await publish('current', f.dependencies)
-  const after = f.calls.slice(start)
-  assert.match(f.prompts[0], /Create GitHub release v1.2.4 at .*No npm upload and no tag change/)
-  assert.equal(after.some(call => call.startsWith('npm version') || call.startsWith('git push') || call.startsWith('approve')), false)
-  assert.equal(after.some(call => call.startsWith('gh release create v1.2.4')), true)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4'])).trim(), tag)
-  assert.deepEqual(f.approved, [])
-  f.prompts.length = 0
-  const second = f.calls.length
-  await publish('current', f.dependencies)
-  assert.deepEqual(f.prompts, [])
-  assert.equal(f.reports.includes('GitHub release already exists: https://example.test/releases/v1.2.4'), true)
-  assert.equal(f.calls.slice(second).some(call => call.startsWith('gh release create')), false)
-})
-
-test('real Git: a published version whose tag is missing on origin stops without retagging', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  await f.command('git', ['push', 'origin', ':refs/tags/v1.2.4'])
-  f.answers['npm view example-package versions --json'] = JSON.stringify(['1.2.4'])
-  f.releases.clear()
-  await assert.rejects(publish('current', f.dependencies), /is not on origin/)
-  assert.equal(await f.command('git', ['tag', '--list']), '')
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'tag', '--list'])).trim(), '')
-  assert.equal(f.releases.has('v1.2.4'), false)
-})
-
-test('real Git: a release-looking commit with unrelated changes is not moved', async t => {
-  const f = await localRelease(t)
-  await publish('patch', f.dependencies)
-  const previousBranch = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  const previousTag = (await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/tags/v1.2.4'])).trim()
-  await writeFile(join(f.checkout, 'unrelated.txt'), 'not generated\n')
-  await f.command('git', ['add', 'unrelated.txt'])
-  await f.command('git', ['commit', '--amend', '--no-edit'])
-  await f.command('git', ['tag', '--force', '-a', 'v1.2.4', '-m', 'v1.2.4'])
-  await f.command('git', ['push', '--atomic', `--force-with-lease=refs/heads/main:${previousBranch}`, `--force-with-lease=refs/tags/v1.2.4:${previousTag}`, 'origin', 'HEAD:refs/heads/main', 'refs/tags/v1.2.4'])
-  const before = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  await assert.rejects(publish('current', f.dependencies), /does not identify a generated/)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), before)
-})
-
-test('real Git: installs a missing remote workflow in a separate commit in the release push', async t => {
-  const f = await localRelease(t)
-  await f.command('git', ['rm', '.github/workflows/publish.yml'])
-  await f.command('git', ['commit', '-m', 'remove workflow for installation test'])
-  await f.command('git', ['push', 'origin', 'main'])
-  const before = (await f.command('git', ['rev-parse', 'HEAD'])).trim()
-  await publish('patch', f.dependencies)
-  assert.equal((await f.command('git', ['log', '-1', '--format=%s', 'HEAD^'])).trim(), 'add npm staging workflow')
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD^^'])).trim(), before)
-  assert.equal((await f.command('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD^'])).trim(), '.github/workflows/publish.yml')
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'show', 'main:.github/workflows/publish.yml'])), await readFile(new URL('./.github/workflows/publish.yml', import.meta.url), 'utf8'))
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main'])).trim(), (await f.command('git', ['rev-parse', 'HEAD'])).trim())
-  assert.deepEqual(f.approved, ['local-release-stage'])
-})
-
-test('does not reinstall a workflow already committed locally when absent remotely', async () => {
-  const f = fixture({
-    'git ls-tree origin/main -- .github/workflows/publish.yml': '',
-    'git ls-tree HEAD -- .github/workflows/publish.yml': '100644 blob local-workflow .github/workflows/publish.yml',
-  })
-  await publish('patch', f.dependencies)
-  assert.equal(f.calls.includes('install workflow'), false)
-})
-
-test('real npm: a stable release without --tag clears a previous tag in the release commit', async t => {
-  const f = await localRelease(t)
-  await f.command('npm', ['pkg', 'set', 'publishConfig.tag=beta', 'publishConfig.access=public'])
-  await f.command('git', ['add', 'package.json'])
-  await f.command('git', ['commit', '-m', 'configure beta tag'])
-  await f.command('git', ['push', 'origin', 'main'])
-  await publish('patch', f.dependencies)
-  const committed = JSON.parse(await f.command('git', ['--git-dir', f.remote, 'show', 'v1.2.4:package.json']))
-  assert.equal(committed.publishConfig.tag, undefined)
-  assert.equal(committed.publishConfig.access, 'public')
-  assert.equal((await f.command('git', ['status', '--porcelain'])).trim(), '')
-})
-
-test('real Git: failed staging leaves the pushed release untagged', async t => {
-  const f = await localRelease(t)
-  const run = f.dependencies.run
-  f.dependencies.run = async (file, args) => {
-    if (file === 'gh' && args[0] === 'run' && args[1] === 'view') {
-      if (args.includes('--log-failed')) return 'stage failed'
-      return JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'failed-run', jobs: [] })
-    }
-    return run(file, args)
-  }
-  await assert.rejects(publish('patch', f.dependencies), /stage failed/)
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'main']), await f.command('git', ['rev-parse', 'HEAD']))
-  assert.equal(await f.command('git', ['--git-dir', f.remote, 'tag', '--list']), '')
-  assert.equal(await f.command('git', ['tag', '--list']), '')
-  assert.deepEqual(f.approved, [])
+test('unpushed source work requires separate confirmation before preparation', async t => {
+  const f = await fixture(t)
+  await f.git('commit', '--allow-empty', '-m', 'work')
+  f.dependencies.confirm = async message => !message.includes('not on origin/main')
+  await assert.rejects(f.release('patch'), /cancelled/)
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.deepEqual(f.state.events, [])
 })
 
 test('packed npm bin runs through its installed symlink and uses the caller repository', async t => {
-  const f = await localRelease(t)
+  const f = await fixture(t)
   const root = fileURLToPath(new URL('.', import.meta.url))
   const source = join(f.root, 'source')
   const excluded = new Set(['.git', 'dist', 'node_modules'].map(name => join(root, name)))
@@ -1150,21 +476,11 @@ test('packed npm bin runs through its installed symlink and uses the caller repo
     assert.equal(help.stderr, '')
   }
   for (const args of [['bad'], ['patch', '--tag'], ['--help', 'patch']]) {
-    await assert.rejects(exec(bin, args, { cwd: consumer }), { code: 1, stderr: new RegExp('Usage:') })
+    await assert.rejects(exec(bin, args, { cwd: consumer }), { code: 1, stderr: /Usage:/ })
   }
   const nested = join(f.checkout, 'nested')
   await mkdir(nested)
   await writeFile(join(f.checkout, 'uncommitted.txt'), 'work in progress\n')
   await assert.rejects(exec(bin, ['current'], { cwd: nested }), /Uncommitted changes/)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), f.initial)
-})
-
-test('real Git: dirty checkout is rejected without changing local or remote history', async t => {
-  const f = await localRelease(t)
-  await writeFile(join(f.checkout, 'uncommitted.txt'), 'work in progress\n')
-  await assert.rejects(publish('patch', f.dependencies), /Uncommitted changes/)
-  assert.equal((await f.command('git', ['rev-parse', 'HEAD'])).trim(), f.initial)
-  assert.equal((await f.command('git', ['--git-dir', f.remote, 'rev-parse', 'refs/heads/main'])).trim(), f.initial)
-  assert.equal((await f.dependencies.package()).version, '1.2.3')
-  assert.deepEqual(f.approved, [])
+  assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
 })
