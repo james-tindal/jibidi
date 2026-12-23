@@ -157,14 +157,14 @@ async function githubOrigin(run: Run) {
 }
 
 async function ensureTrust(name: string, dependencies: Dependencies) {
-  const { run, confirm, interactiveNpm } = dependencies
+  const { run, interactiveNpm } = dependencies
   const repo = await githubOrigin(run)
   const output = (await run('npm', ['trust', 'list', name, '--json'])).trim()
   // npm prints separate pretty-printed objects, not an array, for multiple publishers.
   const publishers = output ? JSON.parse(`[${output.replace(/}\s*\n\s*{/g, '},{')}]`).flat() : []
   if (publishers.some((p: { type: string; repository: string; file: string; environment?: string; permissions?: string[] }) =>
     p.type === 'github' && p.repository === repo && p.file === 'publish.yml' && !p.environment && p.permissions?.includes('createStagedPackage'))) return
-  if (!await confirm(`Allow ${repo} (.github/workflows/publish.yml) to stage ${name} on npm?`)) throw new Error('Release cancelled.')
+  dependencies.report('Configuring trusted publishing…')
   interactiveNpm(['trust', 'github', name, '--repo', repo, '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
 }
 
@@ -198,11 +198,9 @@ async function savedBootstrap(run: Run): Promise<Bootstrap | undefined> {
 }
 
 async function registerPackage(name: string, version: string, dependencies: Dependencies): Promise<Bootstrap> {
-  const { run, confirm, report } = dependencies
+  const { run, report } = dependencies
   if (version === bootstrapVersion) throw new Error(`${bootstrapVersion} is reserved for registering new packages.`)
-  if (!await confirm(`Register ${name} on npm with a public 0.0.0-stage placeholder? Only ${bootstrapVersion} will be staged locally. GitHub Actions will stage ${version} with provenance.`)) {
-    throw new Error('Release cancelled.')
-  }
+  report(`Registering ${name} on npm…`)
   const directory = await mkdtemp(join(tmpdir(), 'jibidi-bootstrap-'))
   try {
     await writeFile(join(directory, 'package.json'), JSON.stringify({ name, version: bootstrapVersion }))
@@ -353,7 +351,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
   } else {
     if (refs.tag && refs.tag !== sha) throw new Error(`Origin tag v${version} already identifies ${short(refs.tag)}. Nothing changed.`)
     if (!sha) {
-      if (!await confirm(`Publish version ${version}?`)) throw new Error('Release cancelled.')
+      if (!await confirm(`Publish ${name}@${version} to npm?`)) throw new Error('Release cancelled.')
       source = await prepareSource(dependencies, head, refs.main)
       if (versions.length === 0 && !bootstrap) bootstrap = await registerPackage(name, version, dependencies)
       if ((await listStages(run, name)).some(stage => stage.version === version)) throw new Error(`${name}@${version} is already staged. No upload attempted.`)
