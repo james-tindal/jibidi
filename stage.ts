@@ -20,7 +20,7 @@ const command = (file: string, args: string[], cwd: string, env = process.env) =
     })
   })
 
-export type Manager = { name: 'npm' | 'pnpm'; version: string }
+export type Manager = { name: 'npm'; version?: string } | { name: 'pnpm'; version: string }
 export type Package = { name: string; version: string; packageManager?: string }
 export type RunManager = (args: string[], cwd: string) => Promise<string>
 type Dependencies = {
@@ -35,8 +35,11 @@ type Dependencies = {
 
 export const publishingManager: Manager = { name: 'pnpm', version: '12.21.0' }
 
-export function buildManager(pkg: Pick<Package, 'packageManager'>): Manager {
-  if (pkg.packageManager === undefined) return publishingManager
+export function buildManager(pkg: Pick<Package, 'packageManager'>, locks = { npm: false, pnpm: false }): Manager {
+  if (pkg.packageManager === undefined) {
+    if (locks.npm && locks.pnpm) throw new Error('Found both npm and pnpm lockfiles. Specify packageManager in package.json.')
+    return locks.npm ? { name: 'npm' } : publishingManager
+  }
   const match = /^(npm|pnpm)@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+sha\d+\.[a-fA-F0-9]+)?$/.exec(pkg.packageManager)
   if (!match) throw new Error(`Unsupported packageManager: ${pkg.packageManager}. Expected an exact npm or pnpm version.`)
   return { name: match[1] === 'npm' ? 'npm' : 'pnpm', version: match[2] }
@@ -44,16 +47,15 @@ export function buildManager(pkg: Pick<Package, 'packageManager'>): Manager {
 
 export async function stage(dependencies: Dependencies) {
   const { root, artifacts, install, hasFile, tarballs, report } = dependencies
-  const manager = buildManager(dependencies.package)
-  report(`Preparing with ${manager.name}@${manager.version}`)
-  const build = await install(manager)
-  if (manager.name === 'npm') {
-    const locked = await hasFile('package-lock.json') || await hasFile('npm-shrinkwrap.json')
-    await build([locked ? 'ci' : 'install'], root)
-  } else {
-    const locked = await hasFile('pnpm-lock.yaml')
-    await build(['install', locked ? '--frozen-lockfile' : '--no-frozen-lockfile'], root)
+  const locks = {
+    npm: await hasFile('package-lock.json') || await hasFile('npm-shrinkwrap.json'),
+    pnpm: await hasFile('pnpm-lock.yaml'),
   }
+  const manager = buildManager(dependencies.package, locks)
+  report(`Preparing with ${manager.version ? `${manager.name}@${manager.version}` : manager.name}`)
+  const build = await install(manager)
+  if (manager.name === 'npm') await build([locks.npm ? 'ci' : 'install'], root)
+  else await build(['install', locks.pnpm ? '--frozen-lockfile' : '--no-frozen-lockfile'], root)
   // The declared manager runs the package's prepack/prepare lifecycle, not the uploader.
   await build(['pack', '--pack-destination', artifacts], root)
   const files = await tarballs()
@@ -92,6 +94,7 @@ async function main() {
       root,
       artifacts,
       async install(manager) {
+        if (!manager.version) return (args, cwd) => command('npm', args, cwd)
         const prefix = join(workspace, `${manager.name}-${manager.version}`)
         await command('npm', [
           'install', '--prefix', prefix, '--no-save', '--package-lock=false', '--no-audit', '--no-fund',

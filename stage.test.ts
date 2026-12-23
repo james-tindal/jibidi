@@ -21,7 +21,8 @@ function fixture(packageManager?: string) {
     async install(manager: Manager) {
       installs.push(manager)
       return async (args: string[], cwd: string): Promise<string> => {
-        calls.push(`${manager.name}@${manager.version} ${args.join(' ')} in ${cwd}`)
+        const tool = manager.version ? `${manager.name}@${manager.version}` : manager.name
+        calls.push(`${tool} ${args.join(' ')} in ${cwd}`)
         return args.includes('publish') ? JSON.stringify({ fixture: { stageId: 'stage-1' } }) : ''
       }
     },
@@ -64,7 +65,31 @@ test('uses immutable installs when a corresponding lockfile exists', async () =>
   }
 })
 
-test('without a project pin, reuses the recent pnpm for preparing and staging', async () => {
+test('unpinned projects use the matching lockfile for installation and packing', async () => {
+  for (const lockfile of ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml']) {
+    const f = fixture()
+    f.dependencies.hasFile = async path => path === lockfile
+    await stage(f.dependencies)
+    const pnpm = lockfile === 'pnpm-lock.yaml'
+    const tool = pnpm ? `pnpm@${publishingManager.version}` : 'npm'
+    assert.equal(f.calls[0], `${tool} ${pnpm ? 'install --frozen-lockfile' : 'ci'} in /project`)
+    assert.equal(f.calls[1], `${tool} pack --pack-destination /artifacts in /project`)
+    assert.equal(f.installs.at(-1), publishingManager)
+  }
+})
+
+test('conflicting lockfiles require an explicit manager before installing', async () => {
+  const f = fixture()
+  f.dependencies.hasFile = async () => true
+  await assert.rejects(stage(f.dependencies), /both npm and pnpm lockfiles/)
+  assert.deepEqual(f.installs, [])
+  const pinned = fixture('npm@10.9.4')
+  pinned.dependencies.hasFile = async () => true
+  await stage(pinned.dependencies)
+  assert.equal(pinned.calls[0], 'npm@10.9.4 ci in /project')
+})
+
+test('without a project pin or lockfile, reuses the recent pnpm for preparing and staging', async () => {
   const f = fixture()
   await stage(f.dependencies)
   assert.deepEqual(f.installs, [publishingManager])
@@ -151,6 +176,7 @@ fs.appendFileSync('build-count.txt', 'built\\n')
     })
     assert.equal(await readFile(join(root, 'build-count.txt'), 'utf8'), 'built\n')
     const builder = buildManager(manifest)
+    assert.ok(builder.version)
     const result = await exec('tar', ['-xOf', uploads[0][3], 'package/dist/manager.txt'])
     assert.match(result.stdout, new RegExp(`${builder.name}/${builder.version.replaceAll('.', '\\.')}`))
     const nestedVersion = await exec('tar', ['-xOf', uploads[0][3], 'package/dist/version.txt'])
