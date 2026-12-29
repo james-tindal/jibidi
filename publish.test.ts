@@ -81,11 +81,12 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
     events: [] as string[], prompts: [] as string[], reports: [] as string[],
     base: '', sha: '', version: '', artifact: 'ci-stage', releases: [] as string[],
     stageFailure: false, promotionFailure: false, approvalFailure: false, rejectFailure: false,
-    releaseFailure: false, publishedVisible: true, race: '', attempt: 1, runSha: '',
+    releaseFailure: false, publishedVisible: true, race: '', runSha: '',
     ready: false, staged: false, promoted: false, stageRuns: 0, prepareRuns: 0,
   }
   const entry = (id: string, version: string): Stage => ({ id, version, packageName: name, status: 'staged' })
   const promote = async () => {
+    assert.ok(state.versions.includes(state.version))
     state.events.push('promote')
     if (state.promotionFailure) return
     if (state.race === 'main') {
@@ -113,6 +114,13 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
     const sha = field('inputs[sha]')
     const version = field('inputs[version]')
     assert.equal(args[1], 'repos/{owner}/{repo}/actions/workflows/publish.yml/dispatches')
+    if (field('inputs[phase]') === 'promote') {
+      assert.equal(field('ref'), releaseBranch)
+      assert.equal(sha, await origin('rev-parse', releaseBranch))
+      assert.equal(version, state.version)
+      await promote()
+      return JSON.stringify({ workflow_run_id: 43 })
+    }
     if (field('inputs[phase]') === 'stage') {
       assert.equal(field('ref'), releaseBranch)
       return startStage(sha, version)
@@ -161,28 +169,21 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
         assert.ok(args.includes(releaseBranch) && args.includes(state.sha) && args.includes('workflow_dispatch'))
         return JSON.stringify([{ databaseId: 99, headSha: 'other' }, { databaseId: 42, headSha: state.sha }])
       }
-      if (action === 'run' && sub === 'rerun') {
-        assert.deepEqual(args, ['run', 'rerun', '42', '--failed'])
-        state.attempt++
-        await promote()
-        return ''
-      }
       if (action === 'run' && sub === 'view') {
         if (args.includes('--log-failed')) return 'failed in CI'
         const preparing = id === '41'
-        if (!preparing && state.ready) {
+        if (id === '42' && state.ready) {
           state.ready = false
           if (!state.stageFailure) {
             state.events.push('stage')
             state.staged = true
             state.stages.push(entry('ci-stage', state.version))
-            await promote()
           }
         }
         return JSON.stringify({
           headBranch: preparing ? 'main' : releaseBranch, headSha: preparing ? state.base : state.runSha || state.sha,
-          attempt: state.attempt, status: 'completed', conclusion: preparing || state.promoted ? 'success' : 'failure',
-          jobs: [{ name: state.staged ? 'promote' : 'stage', conclusion: state.promoted ? 'success' : 'failure', steps: [] }],
+          status: 'completed', conclusion: (preparing || (id === '42' ? state.staged : state.promoted)) ? 'success' : 'failure',
+          jobs: [],
           url: `https://example.test/${id}`,
         })
       }
@@ -222,7 +223,7 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
         state.events.push('reject bootstrap')
       } else {
         assert.deepEqual(args, ['stage', 'approve', 'ci-stage'])
-        assert.ok(state.promoted)
+        assert.equal(state.promoted, false)
         if (state.approvalFailure) throw new Error('approval interrupted')
         state.events.push('approve')
         state.approvals.push(args[2])
@@ -251,7 +252,7 @@ for (const [args, expected] of [
     assert.equal(await f.git('rev-parse', 'HEAD^'), f.initial)
     assert.equal(await f.git('status', '--porcelain'), '')
     assert.equal(await f.git('log', '-1', '--format=%s'), `v${expected}`)
-    assert.deepEqual(f.state.events, ['prepare', 'dispatch stage', 'stage', 'promote', 'approve', 'release'])
+    assert.deepEqual(f.state.events, ['prepare', 'dispatch stage', 'stage', 'approve', 'promote', 'release'])
     assert.equal((await f.dependencies.package()).publishConfig?.tag, args.slice(2)[0])
     assert.equal(f.state.releases[0], `release create v${expected} --verify-tag --title v${expected} --generate-notes ${expected.includes('-') ? '--prerelease ' : ''}--latest${args.length > 1 ? '=false' : ''}`)
   })
@@ -263,7 +264,7 @@ test('first publication preserves the bootstrap until registry confirmation and 
   f.state.trusted = false
   f.state.publishedVisible = false
   await assert.rejects(f.release('major'), /not confirmed publication/)
-  assert.deepEqual(f.state.events, ['bootstrap', 'trust', 'prepare', 'dispatch stage', 'stage', 'promote', 'approve'])
+  assert.deepEqual(f.state.events, ['bootstrap', 'trust', 'prepare', 'dispatch stage', 'stage', 'approve'])
   assert.equal(await f.git('log', '-1', '--format=%s'), 'add npm staging workflow')
   assert.equal((await f.dependencies.package()).version, '1.2.3')
   assert.equal(f.state.stages[0].id, 'temporary')
@@ -380,11 +381,12 @@ test('failed staging leaves main and the tag untouched; current retries against 
 })
 
 for (const race of ['main', 'tag']) {
-  test(`actual workflow push: a competing ${race} update prevents both promotion and approval`, async t => {
+  test(`actual workflow push: a competing ${race} update after approval prevents promotion`, async t => {
     const f = await fixture(t)
     f.state.race = race
     await assert.rejects(f.release('patch'), /stale info|rejected|atomic push failed/)
-    assert.deepEqual(f.state.approvals, [])
+    assert.deepEqual(f.state.approvals, ['ci-stage'])
+    assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
     assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
     if (race === 'main') {
       assert.equal(await f.origin('log', '-1', '--format=%s', 'main'), 'concurrent push')
@@ -396,17 +398,17 @@ for (const race of ['main', 'tag']) {
   })
 }
 
-test('failed promotion retries only that job and only for a matching stage ID', async t => {
+test('failed promotion retries after publication without restaging or approving again', async t => {
   const f = await fixture(t)
   f.state.promotionFailure = true
-  f.state.artifact = 'wrong'
-  await assert.rejects(f.release('patch'), /No matching workflow artifact/)
-  assert.deepEqual(f.state.approvals, [])
+  await assert.rejects(f.release('patch'), /failed in CI/)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
   assert.equal(await f.origin('rev-parse', 'main'), f.initial)
-  f.state.artifact = 'ci-stage'
+  assert.equal(await f.origin('tag', '--list'), '')
   f.state.promotionFailure = false
-  await f.release('current')
-  assert.equal(f.state.attempt, 2)
+  await f.release('patch')
+  assert.deepEqual(f.state.events.slice(-3), ['promote', 'promote', 'release'])
+  assert.equal(await f.origin('rev-parse', 'main'), f.state.sha)
   assert.equal(f.state.stageRuns, 1)
   assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
@@ -415,7 +417,8 @@ test('interrupted approval resumes without changing history, staging again or re
   const f = await fixture(t)
   f.state.approvalFailure = true
   await assert.rejects(f.release('patch'), /approval interrupted/)
-  assert.equal(await f.origin('rev-parse', 'v1.2.4'), f.state.sha)
+  assert.equal(await f.origin('tag', '--list'), '')
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
   assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
   await assert.rejects(f.release('3.0.0'), /pending release/)
   f.state.approvalFailure = false
@@ -426,16 +429,17 @@ test('interrupted approval resumes without changing history, staging again or re
   assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
 
-test('a rejected stage can be staged again without replacing the existing release tag', async t => {
+test('a rejected stage can be staged again from the same commit before tagging', async t => {
   const f = await fixture(t)
   f.state.approvalFailure = true
   await assert.rejects(f.release('patch'), /approval interrupted/)
-  const tag = await f.origin('rev-parse', 'v1.2.4')
+  const prepared = await f.origin('rev-parse', releaseBranch)
+  assert.equal(await f.origin('tag', '--list'), '')
   f.state.stages = []
   f.state.approvalFailure = false
   await f.release('current')
   assert.equal(f.state.stageRuns, 2)
-  assert.equal(await f.origin('rev-parse', 'v1.2.4'), tag)
+  assert.equal(await f.origin('rev-parse', 'v1.2.4'), prepared)
 })
 
 test('a run for the wrong commit is never approved', async t => {
@@ -462,7 +466,7 @@ test('refuses approval if the remote tag changed after staging', async t => {
     await f.origin('update-ref', 'refs/tags/v1.2.4', f.initial)
     return 'ci-stage'
   }
-  await assert.rejects(f.release('patch'), /must both identify/)
+  await assert.rejects(f.release('patch'), /Origin tag v1.2.4 already exists/)
   assert.deepEqual(f.state.approvals, [])
 })
 

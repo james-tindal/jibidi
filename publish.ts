@@ -30,8 +30,7 @@ type Workflow = {
   status: string
   conclusion: string | null
   url: string
-  attempt: number
-  jobs: { name: string; conclusion: string | null; steps: { name: string; status: string }[] }[]
+  jobs: { name: string; steps: { name: string; status: string }[] }[]
 }
 type Refs = { main: string; release?: string; tag?: string }
 
@@ -130,6 +129,13 @@ async function checkCheckout(run: Run) {
   return (await run('git', ['rev-parse', 'HEAD'])).trim()
 }
 
+async function checkWorkflow(run: Run, sha: string) {
+  const workflow = await run('git', ['show', `${sha}:.github/workflows/publish.yml`])
+  if (!workflow.includes("if: inputs.phase == 'promote'")) {
+    throw new Error('Update .github/workflows/publish.yml to promote only after npm publication before releasing.')
+  }
+}
+
 async function prepareSource(dependencies: Dependencies, head: string, main: string) {
   const { run, confirm, report } = dependencies
   const git = (...args: string[]) => run('git', args)
@@ -146,6 +152,7 @@ async function prepareSource(dependencies: Dependencies, head: string, main: str
     await git('commit', '-m', 'add npm staging workflow', '--', path)
   }
   const source = await checkCheckout(run)
+  await checkWorkflow(run, source)
   if (source !== main) {
     report('Pushing release source to origin/main…')
     await git('push', 'origin', `${source}:refs/heads/main`)
@@ -293,14 +300,11 @@ async function cleanupBootstrap(bootstrap: Bootstrap, dependencies: Dependencies
   await run('git', ['config', '--local', '--unset', 'jibidi.bootstrap'])
 }
 
-async function waitForWorkflow(id: number, branch: string, sha: string, { run, report, sleep }: Dependencies, previousAttempt = 0) {
-  const phase = branch === 'main' ? 'Release preparation' : previousAttempt ? 'Git promotion retry' : 'Staging and Git promotion'
-  for (let poll = 0; ; poll++) {
-    const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'headSha,headBranch,status,conclusion,url,jobs,attempt']))
-    if (workflow.headSha !== sha || workflow.headBranch !== branch) throw new Error(`Run ${id} does not identify ${branch} at ${short(sha)}. No approval attempted.`)
-    if (workflow.attempt <= previousAttempt) {
-      if (poll >= 30) throw new Error(`The rerun of ${id} did not start. Check ${workflow.url}.`)
-    } else if (workflow.status === 'completed') {
+async function waitForWorkflow(id: number, branch: string, sha: string, { run, report, sleep }: Dependencies, phase = branch === 'main' ? 'Release preparation' : 'Staging') {
+  for (;;) {
+    const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'headSha,headBranch,status,conclusion,url,jobs']))
+    if (workflow.headSha !== sha || workflow.headBranch !== branch) throw new Error(`Run ${id} does not identify ${branch} at ${short(sha)}.`)
+    if (workflow.status === 'completed') {
       report(`${phase}: ${workflow.conclusion} — ${workflow.url}`)
       return workflow
     } else {
@@ -314,7 +318,7 @@ async function waitForWorkflow(id: number, branch: string, sha: string, { run, r
 async function requireSuccess(run: Run, id: number, workflow: Workflow) {
   if (workflow.conclusion === 'success') return
   const logs = await run('gh', ['run', 'view', String(id), '--log-failed'])
-  throw new Error(`Release workflow did not succeed. No approval attempted. ${workflow.url}\n${logs}`)
+  throw new Error(`Release workflow did not succeed. ${workflow.url}\n${logs}`)
 }
 
 async function stagingRun(sha: string, justPrepared: boolean, dependencies: Dependencies) {
@@ -330,9 +334,17 @@ async function stagingRun(sha: string, justPrepared: boolean, dependencies: Depe
   throw new Error(`No staging run appeared for ${short(sha)}. Check GitHub Actions and retry with jibidi current.`)
 }
 
+async function verifyPending(run: Run, version: string, sha: string) {
+  const refs = await remoteRefs(run, version)
+  if (refs.release !== sha) throw new Error(`The release branch no longer identifies ${short(sha)}.`)
+  if (refs.tag) throw new Error(`Origin tag v${version} already exists.`)
+  const parents = (await run('git', ['show', '-s', '--format=%P', sha])).trim()
+  if (parents !== refs.main) throw new Error('origin/main changed since release preparation. Git promotion would overwrite other work.')
+}
+
 async function verifyPromotion(run: Run, version: string, sha: string) {
   const refs = await remoteRefs(run, version)
-  if (refs.release !== sha || refs.tag !== sha) throw new Error(`The release branch and v${version} must both identify ${short(sha)}. No approval attempted.`)
+  if (refs.release !== sha || refs.tag !== sha) throw new Error(`The release branch and v${version} must both identify ${short(sha)}.`)
   await run('git', ['fetch', '--no-tags', 'origin', 'main'])
   await run('git', ['merge-base', '--is-ancestor', sha, refs.main])
 }
@@ -352,13 +364,7 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     if (!id || !previous || (await dependencies.stageId(id)).trim() !== stageId) {
       throw new Error(`No matching workflow artifact for ${name}@${version} (${stageId}). No approval attempted.`)
     }
-    if (previous.conclusion !== 'success') {
-      if (!previous.jobs.some(job => job.name === 'promote' && job.conclusion === 'failure')) await requireSuccess(run, id, previous)
-      if (!await confirm(`Retry only the failed Git promotion for v${version}?`)) throw new Error('Release cancelled.')
-      report(`Retrying Git promotion for v${version} on GitHub Actions…`)
-      await run('gh', ['run', 'rerun', String(id), '--failed'])
-      await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, previous.attempt))
-    }
+    await requireSuccess(run, id, previous)
   } else {
     if (justPrepared && id && previous) {
       await requireSuccess(run, id, previous)
@@ -374,8 +380,8 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     report('Checking the npm stage ID against the GitHub Actions artifact…')
     if ((await dependencies.stageId(id)).trim() !== stageId) throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
   }
-  report(`Verifying the release branch, v${version} and origin/main against ${short(sha)}…`)
-  await verifyPromotion(run, version, sha)
+  report(`Checking that ${short(sha)} can advance origin/main and create v${version}…`)
+  await verifyPending(run, version, sha)
   report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
   interactiveNpm(['stage', 'approve', stageId])
   report(`Confirming publication of ${name}@${version} on npm…`)
@@ -419,14 +425,15 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const published = versions.includes(version)
   let sha = refs.release
   let source = head
+  if (sha && !refs.tag) await checkWorkflow(run, sha)
   if (published) {
-    if (!refs.tag) throw new Error(`${name}@${version} is already published on npm, but v${version} is not on origin. Nothing changed.`)
-    if (sha && sha !== refs.tag) throw new Error('The published tag does not match the pending release. Nothing changed.')
-    sha = refs.tag
+    if (sha && refs.tag && sha !== refs.tag) throw new Error('The published tag does not match the pending release. Nothing changed.')
+    sha ??= refs.tag
+    if (!sha) throw new Error(`${name}@${version} is already published on npm, but v${version} is not on origin. Nothing changed.`)
     const pkg = pending ?? await releasePackage(run, sha)
     if (pkg.name !== name || pkg.version !== version) throw new Error(`v${version} does not identify ${name}@${version}. Nothing changed.`)
   } else {
-    if (refs.tag && refs.tag !== sha) throw new Error(`Origin tag v${version} already identifies ${short(refs.tag)}. Nothing changed.`)
+    if (refs.tag) throw new Error(`Origin tag v${version} already identifies ${short(refs.tag)}. Nothing changed.`)
     if (!sha) {
       if (!await confirm(`Publish ${name}@${version} to npm?`)) throw new Error('Release cancelled.')
       report('Checking release source against origin/main…')
@@ -449,10 +456,16 @@ export async function publish(args: string[], dependencies: Dependencies) {
     }
     await stageAndApprove(name, version, sha, !refs.release, dependencies)
   }
-  if (bootstrap) await cleanupBootstrap(bootstrap, dependencies)
+  if (!refs.tag) {
+    report(`${name}@${version} is published. Starting Git promotion on GitHub Actions…`)
+    await verifyPending(run, version, sha)
+    const id = await dispatch(run, 'promote', sha, version)
+    await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, 'Git promotion'))
+  }
   if (!published || refs.release) {
-    report('Rechecking the release refs and checkout before cleanup…')
+    report('Verifying the promoted Git refs before cleanup…')
     await verifyPromotion(run, version, sha)
+    if (bootstrap) await cleanupBootstrap(bootstrap, dependencies)
     if (await checkCheckout(run) !== source) throw new Error('The checkout changed. Release published; retry cleanup with jibidi current.')
     report('Fast-forwarding local main to origin/main…')
     await run('git', ['merge', '--ff-only', 'origin/main'])

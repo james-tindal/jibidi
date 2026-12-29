@@ -7,7 +7,7 @@ export type Run = (file: string, args: string[]) => Promise<string>
 export type Package = { name: string; version: string; repository?: string | { url?: string }; publishConfig?: { tag?: string } }
 export const releaseBranch = 'jibidi/release'
 
-export async function dispatch(run: Run, phase: 'prepare' | 'stage', sha: string, version: string, tag?: string) {
+export async function dispatch(run: Run, phase: 'prepare' | 'stage' | 'promote', sha: string, version: string, tag?: string) {
   const branch = phase === 'prepare' ? 'main' : releaseBranch
   const result = await run('gh', [
     'api', 'repos/{owner}/{repo}/actions/workflows/publish.yml/dispatches',
