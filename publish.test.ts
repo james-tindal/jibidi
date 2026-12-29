@@ -130,6 +130,7 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
     state.prepareRuns++
     state.events.push('prepare')
     state.base = sha
+    if (state.prepareRuns > 1) await rm(runner, { recursive: true })
     await git('clone', remote, runner)
     await command(runner, 'git', ['checkout', '--detach', sha])
     const run: Run = async (file, options) => file === 'gh' ? dispatch(options) : command(runner, file, options)
@@ -203,6 +204,10 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
   }
   const dependencies: Deps = {
     run, installWorkflow,
+    async choose(choices) {
+      assert.ok(choices.some(choice => choice.action === 'resume'))
+      return 'resume'
+    },
     captureTrust() { assert.fail('Unexpected interactive trust lookup') },
     package: async () => JSON.parse(await readFile(join(checkout, 'package.json'), 'utf8')),
     async confirm(message) { state.prompts.push(message); return true },
@@ -216,7 +221,10 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
         state.trusted = true
         return
       }
-      if (args[1] === 'reject') {
+      if (args[1] === 'reject' && args[2] === 'ci-stage') {
+        assert.ok(!state.versions.includes(state.version))
+        state.events.push('reject release')
+      } else if (args[1] === 'reject') {
         assert.deepEqual(args, ['stage', 'reject', 'temporary'])
         assert.ok(state.versions.includes(state.version))
         if (state.rejectFailure) throw new Error('rejection interrupted')
@@ -440,6 +448,84 @@ test('a rejected stage can be staged again from the same commit before tagging',
   await f.release('current')
   assert.equal(f.state.stageRuns, 2)
   assert.equal(await f.origin('rev-parse', 'v1.2.4'), prepared)
+})
+
+test('recovery restarts from updated source when main has moved since staging', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  const old = f.state.sha
+  await f.git('commit', '--allow-empty', '-m', 'remote fix')
+  await f.git('push', 'origin', 'main')
+  await writeFile(join(f.checkout, 'fix'), 'local fix')
+  await f.git('add', 'fix')
+  await f.git('commit', '-m', 'local fix')
+  const fixed = await f.git('rev-parse', 'HEAD')
+  f.dependencies.choose = async choices => {
+    assert.deepEqual(choices.map(choice => choice.action), ['restart', 'cancel', 'exit'])
+    assert.match(f.state.reports.join('\n'), /1 later commits on origin\/main, 1 local-only commits/)
+    return 'restart'
+  }
+  f.dependencies.confirm = async prompt => {
+    if (prompt.includes('Proceed?')) {
+      assert.match(prompt, /Reject npm stage ci-stage/)
+      assert.match(prompt, /Delete jibidi\/release from GitHub/)
+    }
+    return true
+  }
+  f.state.approvalFailure = false
+  await f.release('patch')
+  assert.equal(await f.origin('show', 'v1.2.4:fix'), 'local fix')
+  assert.equal(await f.origin('rev-parse', 'main^'), fixed)
+  assert.equal(JSON.parse(await f.origin('show', 'main^:package.json')).version, '1.2.3')
+  assert.notEqual(f.state.sha, old)
+  assert.deepEqual(f.state.events.slice(-7), ['reject release', 'prepare', 'dispatch stage', 'stage', 'approve', 'promote', 'release'])
+})
+
+test('exit and declined cancellation leave the pending stage and release branch intact', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  f.dependencies.choose = async choices => {
+    assert.deepEqual(choices.map(choice => choice.action), ['resume', 'cancel', 'exit'])
+    return 'exit'
+  }
+  await f.release('patch')
+  f.dependencies.choose = async () => 'cancel'
+  f.dependencies.confirm = async () => false
+  await f.release('patch')
+  assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
+  assert.equal(f.state.stages[0].id, 'ci-stage')
+  f.dependencies.confirm = async () => true
+  await f.release('patch')
+  assert.equal(await f.origin('branch', '--list', releaseBranch), '')
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.deepEqual(f.state.stages, [])
+})
+
+test('cancellation stops if npm publishes while the user is deciding', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  f.dependencies.choose = async () => 'cancel'
+  f.dependencies.confirm = async () => { f.state.versions.push(f.state.version); return true }
+  await assert.rejects(f.release('patch'), /publication changed/)
+  assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
+  assert.equal(f.state.stages[0].id, 'ci-stage')
+})
+
+test('a published release only offers completion or exit', async t => {
+  const f = await fixture(t)
+  f.state.promotionFailure = true
+  await assert.rejects(f.release('patch'), /failed in CI/)
+  f.dependencies.choose = async choices => {
+    assert.deepEqual(choices.map(choice => choice.action), ['resume', 'exit'])
+    assert.match(f.state.reports.join('\n'), /npm: Published/)
+    return 'exit'
+  }
+  await f.release('patch')
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
 
 test('a run for the wrong commit is never approved', async t => {

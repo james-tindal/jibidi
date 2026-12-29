@@ -13,7 +13,11 @@ import type { Package, Run } from './release-commit.ts'
 
 const exec = promisify(execFile)
 
+type RecoveryAction = 'resume' | 'restart' | 'cancel' | 'exit'
+type Choice = { action: RecoveryAction; label: string }
+
 type Dependencies = {
+  choose: (choices: Choice[]) => Promise<RecoveryAction>
   run: Run
   confirm: (message: string) => Promise<boolean>
   report: (message: string) => void
@@ -132,7 +136,7 @@ async function checkCheckout(run: Run) {
 async function checkWorkflow(run: Run, sha: string) {
   const workflow = await run('git', ['show', `${sha}:.github/workflows/publish.yml`])
   if (!workflow.includes("if: inputs.phase == 'promote'")) {
-    throw new Error('Update .github/workflows/publish.yml to promote only after npm publication before releasing.')
+    throw new Error('Update .github/workflows/publish.yml so it updates main and creates the Git tag only after npm confirms publication.')
   }
 }
 
@@ -339,7 +343,7 @@ async function verifyPending(run: Run, version: string, sha: string) {
   if (refs.release !== sha) throw new Error(`The release branch no longer identifies ${short(sha)}.`)
   if (refs.tag) throw new Error(`Origin tag v${version} already exists.`)
   const parents = (await run('git', ['show', '-s', '--format=%P', sha])).trim()
-  if (parents !== refs.main) throw new Error('origin/main changed since release preparation. Git promotion would overwrite other work.')
+  if (parents !== refs.main) throw new Error('origin/main changed since release preparation. Updating main would overwrite other work.')
 }
 
 async function verifyPromotion(run: Run, version: string, sha: string) {
@@ -391,6 +395,89 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
   report(`Published ${name}@${version}`)
 }
 
+async function recoverRelease(dependencies: Dependencies, refs: Refs, head: string, pkg: Package, published: boolean, bootstrap?: Bootstrap) {
+  const { run, report, confirm, choose, interactiveNpm } = dependencies
+  const { name, version } = pkg
+  const sha = refs.release
+  if (!sha) throw new Error('Missing pending release branch.')
+  const git = (...args: string[]) => run('git', args)
+  report(`Inspecting the unfinished release of ${name}@${version}…`)
+  await git('fetch', '--no-tags', 'origin', 'main')
+  const parent = (await git('show', '-s', '--format=%P', sha)).trim()
+  if (!parent || parent.includes(' ')) throw new Error('Expected a release commit with one parent.')
+  const [behind, ahead] = (await git('rev-list', '--left-right', '--count', `${refs.main}...${head}`)).trim().split(/\s+/).map(Number)
+  const onMain = (await git('merge-base', sha, refs.main)).trim() === sha
+  const base = onMain ? sha : parent
+  const newer = Number(await git('rev-list', '--count', `${base}..${refs.main}`))
+  const stages = (await listStages(run, name)).filter(stage => stage.version === version)
+  const stage = stages.length ? matchingStage(stages, name, version) : undefined
+  const releaseUrl = await githubReleaseUrl(run, `v${version}`)
+  const summary = [
+    `Unfinished release: ${name}@${version}`,
+    `npm: ${published ? 'Published' : stage ? `Not published. Stage ${stage.id}: ${stage.status}` : 'Not published. No pending stage.'}`,
+    `GitHub: ${releaseUrl ?? 'No GitHub release.'}`,
+    `Git: ${onMain ? 'The version bump is already on main' : 'The version bump is on the release branch only'}. ${refs.tag ? `v${version} points to ${short(refs.tag)}` : `No v${version} tag`}.`,
+    `Source: ${short(sha)}. ${newer} later commits on origin/main, ${ahead} local-only commits${behind ? `, local main is ${behind} commits behind origin/main` : ''}.`,
+  ]
+  if (!published && (newer || ahead)) summary.push('The staged source excludes those later and local-only commits.')
+  if (bootstrap) summary.push('The temporary npm registration stage is separate from this release.')
+  report(summary.join('\n'))
+  if (onMain ? !published || refs.tag !== sha : refs.tag) throw new Error('The release branch, main and tag do not match the npm release state. No changes made.')
+  if (!published && releaseUrl) throw new Error('A GitHub release already exists for this unpublished version. No changes made.')
+  const choices: Choice[] = []
+  if (published) {
+    if (!onMain && parent !== refs.main) throw new Error('The package is already published on npm. Updating main to the release commit would overwrite newer work.')
+    choices.push({ action: 'resume', label: onMain ? 'Finish cleanup without republishing' : `Update main, create the tag v${version} and finish cleanup without republishing` })
+  } else {
+    const id = await stagingRun(sha, false, dependencies)
+    if (id) {
+      const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'headSha,headBranch,status,conclusion,url']))
+      report(`Staging workflow: ${workflow.conclusion ?? workflow.status} — ${workflow.url}`)
+      if (workflow.headSha !== sha || workflow.headBranch !== releaseBranch || workflow.status !== 'completed') {
+        throw new Error('Cannot change a pending release without a completed workflow for this commit.')
+      }
+    }
+    if (stage && (!id || (await dependencies.stageId(id)).trim() !== stage.id)) {
+      throw new Error(`No matching workflow artifact for ${name}@${version} (${stage.id}). No changes made.`)
+    }
+    if (parent === refs.main && (!stage || ['validating', 'staged'].includes(stage.status))) {
+      choices.push({ action: 'resume', label: stage ? `Approve the existing package from ${short(sha)} without rebuilding` : `Stage and approve the prepared commit ${short(sha)}` })
+    }
+    if (!stage || stage.status === 'staged') {
+      if (!behind && (newer || ahead)) choices.push({ action: 'restart', label: `Discard this attempt and rebuild ${version} from local main` })
+      choices.push({ action: 'cancel', label: 'Cancel this unpublished release without rebuilding' })
+    }
+  }
+  choices.push({ action: 'exit', label: 'Exit without making changes' })
+  const action = await choose(choices)
+  if (!choices.some(choice => choice.action === action)) throw new Error('Invalid recovery choice.')
+  if (action === 'exit' || action === 'resume') return action
+  const changes = [
+    ...(stage ? [`Reject npm stage ${stage.id} for ${name}@${version}.`] : []),
+    `Delete ${releaseBranch} from GitHub.`,
+    ...(bootstrap ? ['Keep the temporary npm registration stage.'] : []),
+    ...(action === 'restart' ? [`Start a fresh release of ${name}@${version}.`] : []),
+  ]
+  if (!await confirm(`${changes.join('\n')}\nProceed?`)) return 'exit'
+  if (await checkCheckout(run) !== head || (await publishedVersions(run, name)).includes(version)) throw new Error('The checkout or publication changed. Stopping recovery.')
+  const latest = await remoteRefs(run, version)
+  if (latest.main !== refs.main || latest.release !== sha || latest.tag !== refs.tag || await githubReleaseUrl(run, `v${version}`)) {
+    throw new Error('GitHub changed during confirmation. Stopping recovery.')
+  }
+  const current = (await listStages(run, name)).filter(item => item.version === version)
+  if (stage ? selectStage(current, name, version) !== stage.id : current.length) throw new Error('The npm stage changed. Stopping recovery.')
+  if (stage) {
+    report(`Rejecting ${name}@${version}. Complete npm’s 2FA prompt.`)
+    interactiveNpm(['stage', 'reject', stage.id])
+    if ((await listStages(run, name)).some(item => item.version === version)) throw new Error('npm still lists the stage. Git refs left intact.')
+  }
+  const branch = `refs/heads/${releaseBranch}`
+  report(`Deleting the temporary ${releaseBranch} branch from origin…`)
+  await git('push', `--force-with-lease=${branch}:${sha}`, 'origin', `:${branch}`)
+  report(`Cancelled ${name}@${version}.`)
+  return action
+}
+
 export async function publish(args: string[], dependencies: Dependencies) {
   const { run, confirm, report } = dependencies
   const { versionArgs, distTag } = releaseOptions(args)
@@ -411,9 +498,10 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const pending = refs.release ? await releasePackage(run, refs.release) : undefined
   const pendingVersion = pending?.version ?? bootstrap?.version
   if (pendingVersion && pendingVersion !== version) {
-    if (!['current', 'major', 'minor', 'patch'].includes(versionArgs[0]) || !await confirm(`Resume pending ${name}@${pendingVersion} instead of ${version}?`)) {
+    if (!['current', 'major', 'minor', 'patch'].includes(versionArgs[0])) {
       throw new Error(`Finish the pending release ${pendingVersion} first.`)
     }
+    report(`Requested ${version}, but ${name}@${pendingVersion} is unfinished.`)
     version = pendingVersion
     const updated = await remoteRefs(run, version)
     if (updated.release !== refs.release) throw new Error('The release branch changed during confirmation.')
@@ -425,6 +513,16 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const published = versions.includes(version)
   let sha = refs.release
   let source = head
+  if (pending) {
+    const action = await recoverRelease(dependencies, refs, head, pending, published, bootstrap)
+    if (action === 'exit' || action === 'cancel') return
+    if (action === 'restart') {
+      const tag = pending.publishConfig?.tag
+      return publish(tag ? [version, '--tag', tag] : [version], dependencies)
+    }
+  } else if (bootstrap) {
+    report(`Registration for ${name}@${version} is pending. The temporary stage will not be published.`)
+  }
   if (sha && !refs.tag) await checkWorkflow(run, sha)
   if (published) {
     if (sha && refs.tag && sha !== refs.tag) throw new Error('The published tag does not match the pending release. Nothing changed.')
@@ -457,13 +555,13 @@ export async function publish(args: string[], dependencies: Dependencies) {
     await stageAndApprove(name, version, sha, !refs.release, dependencies)
   }
   if (!refs.tag) {
-    report(`${name}@${version} is published. Starting Git promotion on GitHub Actions…`)
+    report(`${name}@${version} is published. Asking GitHub Actions to update main and create the tag v${version}…`)
     await verifyPending(run, version, sha)
     const id = await dispatch(run, 'promote', sha, version)
-    await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, 'Git promotion'))
+    await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, `Updating main and creating v${version}`))
   }
   if (!published || refs.release) {
-    report('Verifying the promoted Git refs before cleanup…')
+    report('Checking main and the Git tag before cleanup…')
     await verifyPromotion(run, version, sha)
     if (bootstrap) await cleanupBootstrap(bootstrap, dependencies)
     if (await checkCheckout(run) !== source) throw new Error('The checkout changed. Release published; retry cleanup with jibidi current.')
@@ -536,6 +634,16 @@ async function main() {
           return await readFile(join(directory, 'jibidi-stage-id'), 'utf8')
         } finally {
           await rm(directory, { recursive: true, force: true })
+        }
+      },
+      async choose(choices) {
+        console.log('\nWhat would you like to do?')
+        choices.forEach(({ label }, index) => console.log(`  ${index + 1}. ${label}`))
+        for (;;) {
+          const answer = (await terminal.question('Choose a number (Enter to exit): ')).trim()
+          if (!answer) return 'exit'
+          const choice = choices.find((_, index) => String(index + 1) === answer)
+          if (choice) return choice.action
         }
       },
       confirm: async message => /^(y|yes)$/i.test((await terminal.question(`${message} [y/N] `)).trim()),
