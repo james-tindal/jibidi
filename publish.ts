@@ -216,14 +216,35 @@ async function listStages(run: Run, name: string) {
   return stages.filter(stage => stage.packageName === name)
 }
 
-export function selectStage(stages: unknown, name: string, version: string): string {
+function matchingStage(stages: unknown, name: string, version: string) {
   if (!Array.isArray(stages)) throw new Error('npm stage list did not return an array.')
   const matches = stages.filter(stage => stage !== null && typeof stage === 'object'
     && stage.packageName === name && stage.version === version)
   if (matches.length !== 1) throw new Error(`Expected exactly one staged ${name}@${version}; found ${matches.length}. No approval attempted.`)
   const { id, status } = matches[0]
-  if (typeof id !== 'string' || !id || status !== 'staged') throw new Error(`Invalid or non-staged entry for ${name}@${version}. No approval attempted.`)
+  if (typeof id !== 'string' || !id) throw new Error(`Invalid stage ID for ${name}@${version}. No approval attempted.`)
+  return { id, status }
+}
+
+export function selectStage(stages: unknown, name: string, version: string): string {
+  const { id, status } = matchingStage(stages, name, version)
+  if (status !== 'staged') throw new Error(`Unexpected stage status for ${name}@${version}: ${status}. No approval attempted.`)
   return id
+}
+
+async function waitForValidation(stages: unknown, name: string, version: string, { run, report, sleep }: Dependencies) {
+  const { id, status } = matchingStage(stages, name, version)
+  if (status === 'validating') {
+    report(`Waiting for npm to validate ${name}@${version}…`)
+    do {
+      await sleep(2000)
+      stages = await listStages(run, name)
+      const stage = matchingStage(stages, name, version)
+      if (stage.id !== id) throw new Error(`Stage ID changed for ${name}@${version}. No approval attempted.`)
+      if (stage.status !== 'validating') break
+    } while (true)
+  }
+  return selectStage(stages, name, version)
 }
 
 const bootstrapVersion = '0.0.0-bootstrap'
@@ -315,8 +336,9 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
   const previous = id ? await waitForWorkflow(id, releaseBranch, sha, dependencies) : undefined
   const stages = await listStages(run, name)
   const existing = stages.some(stage => stage.version === version)
+  let stageId: string
   if (existing) {
-    const stageId = selectStage(stages, name, version)
+    stageId = await waitForValidation(stages, name, version, dependencies)
     if (!id || !previous || (await dependencies.stageId(id)).trim() !== stageId) {
       throw new Error(`No matching workflow artifact for ${name}@${version} (${stageId}). No approval attempted.`)
     }
@@ -335,10 +357,10 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     await ensureTrust(name, dependencies)
     id = await dispatch(run, 'stage', sha, version)
     await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies))
+    stageId = await waitForValidation(await listStages(run, name), name, version, dependencies)
+    if ((await dependencies.stageId(id)).trim() !== stageId) throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
   }
   await verifyPromotion(run, version, sha)
-  const stageId = selectStage(existing ? stages : await listStages(run, name), name, version)
-  if (!existing && (await dependencies.stageId(id)).trim() !== stageId) throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
   report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
   interactiveNpm(['stage', 'approve', stageId])
   if (!(await publishedVersions(run, name)).includes(version)) {

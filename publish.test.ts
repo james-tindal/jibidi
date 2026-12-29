@@ -281,6 +281,38 @@ test('first publication preserves the bootstrap until registry confirmation and 
   assert.equal(await f.git('rev-parse', 'HEAD'), f.state.sha)
 })
 
+for (const outcome of ['staged', 'failed', 'replaced'] as const) {
+  test(`npm validation: ${outcome}`, async t => {
+    const f = await fixture(t)
+    let polls = 0
+    f.dependencies.run = async (file, args) => {
+      if (file === 'npm' && args[0] === 'stage' && args[1] === 'list' && f.state.staged) {
+        const stage = f.entry('ci-stage', '1.2.4')
+        if (++polls <= 61) stage.status = 'validating'
+        else if (outcome === 'replaced') stage.id = 'replacement'
+        else stage.status = outcome
+        return JSON.stringify([stage])
+      }
+      return f.run(file, args)
+    }
+    f.dependencies.sleep = async ms => {
+      if (!polls) return
+      assert.equal(ms, 2000)
+      assert.ok(f.state.reports.some(message => message.includes('Waiting for npm to validate example-package@1.2.4')))
+      assert.deepEqual(f.state.approvals, [])
+      assert.ok(polls <= 61)
+    }
+    if (outcome === 'staged') {
+      await f.release('patch')
+      assert.deepEqual(f.state.approvals, ['ci-stage'])
+    } else {
+      await assert.rejects(f.release('patch'), outcome === 'failed' ? /status.*failed/ : /Stage ID changed/)
+      assert.deepEqual(f.state.approvals, [])
+    }
+    assert.equal(polls, 62)
+  })
+}
+
 for (const scenario of ['matching publisher', 'no publishers', 'lost capture'] as const) {
   test(`interactive trust lookup after EOTP: ${scenario}`, async t => {
     const f = await fixture(t)
