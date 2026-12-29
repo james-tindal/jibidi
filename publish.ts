@@ -146,7 +146,10 @@ async function prepareSource(dependencies: Dependencies, head: string, main: str
     await git('commit', '-m', 'add npm staging workflow', '--', path)
   }
   const source = await checkCheckout(run)
-  if (source !== main) await git('push', 'origin', `${source}:refs/heads/main`)
+  if (source !== main) {
+    report('Pushing release source to origin/main…')
+    await git('push', 'origin', `${source}:refs/heads/main`)
+  }
   return source
 }
 
@@ -197,6 +200,7 @@ async function ensureTrust(name: string, dependencies: Dependencies, bootstrap?:
   const publisher = JSON.stringify({ name, repo, file: 'publish.yml' })
   const saved = (await run('git', ['config', '--local', '--default', '', '--get', 'jibidi.publisher'])).trim()
   if (saved === publisher) return
+  if (!bootstrap) dependencies.report(`Checking trusted publishers for ${name} on npm…`)
   // A new package has no prior publisher. Listing trust can itself require interactive 2FA.
   if (bootstrap || !await hasPublisher(dependencies, name, repo)) {
     dependencies.report('Configuring trusted publishing…')
@@ -277,28 +281,31 @@ async function registerPackage(name: string, version: string, dependencies: Depe
 async function cleanupBootstrap(bootstrap: Bootstrap, dependencies: Dependencies) {
   const { run, interactiveNpm, report } = dependencies
   const { name, version, id } = bootstrap
+  report(`Checking for the temporary npm stage for ${name}…`)
   const stage = (await listStages(run, name)).find(entry => entry.id === id)
   if (stage) {
     if (stage.version !== bootstrapVersion) throw new Error(`Unexpected version for bootstrap stage ${id}. Nothing rejected.`)
     report(`${name}@${version} is published. Rejecting only ${bootstrapVersion} (${id}). Complete npm's 2FA prompt.`)
     interactiveNpm(['stage', 'reject', id])
+    report('Confirming removal of the temporary npm stage…')
     if ((await listStages(run, name)).some(entry => entry.id === id)) throw new Error(`Bootstrap stage ${id} is still present. Retry cleanup with jibidi ${version}.`)
   }
   await run('git', ['config', '--local', '--unset', 'jibidi.bootstrap'])
 }
 
 async function waitForWorkflow(id: number, branch: string, sha: string, { run, report, sleep }: Dependencies, previousAttempt = 0) {
+  const phase = branch === 'main' ? 'Release preparation' : previousAttempt ? 'Git promotion retry' : 'Staging and Git promotion'
   for (let poll = 0; ; poll++) {
     const workflow: Workflow = JSON.parse(await run('gh', ['run', 'view', String(id), '--json', 'headSha,headBranch,status,conclusion,url,jobs,attempt']))
     if (workflow.headSha !== sha || workflow.headBranch !== branch) throw new Error(`Run ${id} does not identify ${branch} at ${short(sha)}. No approval attempted.`)
     if (workflow.attempt <= previousAttempt) {
       if (poll >= 30) throw new Error(`The rerun of ${id} did not start. Check ${workflow.url}.`)
     } else if (workflow.status === 'completed') {
-      report(`${workflow.conclusion}: ${workflow.url}`)
+      report(`${phase}: ${workflow.conclusion} — ${workflow.url}`)
       return workflow
     } else {
       const active = workflow.jobs.flatMap(job => job.steps.filter(step => step.status === 'in_progress').map(step => `${job.name}: ${step.name}`))
-      report(active.join(' | ') || workflow.status)
+      report(active.join(' | ') || `${phase}: ${workflow.status.replaceAll('_', ' ')} on GitHub Actions…`)
     }
     await sleep(2000)
   }
@@ -332,19 +339,23 @@ async function verifyPromotion(run: Run, version: string, sha: string) {
 
 async function stageAndApprove(name: string, version: string, sha: string, justPrepared: boolean, dependencies: Dependencies) {
   const { run, report, confirm, interactiveNpm } = dependencies
+  report(`Looking for the staging workflow for ${name}@${version} at ${short(sha)}…`)
   let id = await stagingRun(sha, justPrepared, dependencies)
   const previous = id ? await waitForWorkflow(id, releaseBranch, sha, dependencies) : undefined
+  report(`Checking npm for a staged ${name}@${version}…`)
   const stages = await listStages(run, name)
   const existing = stages.some(stage => stage.version === version)
   let stageId: string
   if (existing) {
     stageId = await waitForValidation(stages, name, version, dependencies)
+    report('Checking the npm stage ID against the GitHub Actions artifact…')
     if (!id || !previous || (await dependencies.stageId(id)).trim() !== stageId) {
       throw new Error(`No matching workflow artifact for ${name}@${version} (${stageId}). No approval attempted.`)
     }
     if (previous.conclusion !== 'success') {
       if (!previous.jobs.some(job => job.name === 'promote' && job.conclusion === 'failure')) await requireSuccess(run, id, previous)
       if (!await confirm(`Retry only the failed Git promotion for v${version}?`)) throw new Error('Release cancelled.')
+      report(`Retrying Git promotion for v${version} on GitHub Actions…`)
       await run('gh', ['run', 'rerun', String(id), '--failed'])
       await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, previous.attempt))
     }
@@ -355,14 +366,19 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     }
     if (!await confirm(`Stage ${name}@${version} again from ${short(sha)}?`)) throw new Error('Release cancelled.')
     await ensureTrust(name, dependencies)
+    report(`Starting the staging workflow for ${name}@${version}…`)
     id = await dispatch(run, 'stage', sha, version)
     await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies))
+    report(`Checking npm for a staged ${name}@${version}…`)
     stageId = await waitForValidation(await listStages(run, name), name, version, dependencies)
+    report('Checking the npm stage ID against the GitHub Actions artifact…')
     if ((await dependencies.stageId(id)).trim() !== stageId) throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
   }
+  report(`Verifying the release branch, v${version} and origin/main against ${short(sha)}…`)
   await verifyPromotion(run, version, sha)
   report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
   interactiveNpm(['stage', 'approve', stageId])
+  report(`Confirming publication of ${name}@${version} on npm…`)
   if (!(await publishedVersions(run, name)).includes(version)) {
     throw new Error(`npm has not confirmed publication of ${name}@${version}. Release refs left intact. Retry with jibidi current.`)
   }
@@ -370,17 +386,19 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
 }
 
 export async function publish(args: string[], dependencies: Dependencies) {
-  const { run, confirm } = dependencies
+  const { run, confirm, report } = dependencies
   const { versionArgs, distTag } = releaseOptions(args)
   const current = await dependencies.package()
   const { name } = current
   let version = targetVersion(versionArgs, current.version)
   if (versionParts(version).prerelease && !distTag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
+  report('Checking the Git checkout, GitHub and npm sign-ins, and npm version…')
   const head = await checkCheckout(run)
   await run('gh', ['auth', 'status'])
   await run('npm', ['whoami'])
   const [major, minor] = (await run('npm', ['--version'])).trim().split('.').map(Number)
   if (major < 11 || (major === 11 && minor < 15)) throw new Error('Staged publishing requires npm 11.15.0 or later.')
+  report(`Checking published versions of ${name} and looking for a pending release…`)
   const versions = await publishedVersions(run, name)
   let bootstrap = await savedBootstrap(run)
   let refs = await remoteRefs(run, version)
@@ -411,12 +429,16 @@ export async function publish(args: string[], dependencies: Dependencies) {
     if (refs.tag && refs.tag !== sha) throw new Error(`Origin tag v${version} already identifies ${short(refs.tag)}. Nothing changed.`)
     if (!sha) {
       if (!await confirm(`Publish ${name}@${version} to npm?`)) throw new Error('Release cancelled.')
+      report('Checking release source against origin/main…')
       source = await prepareSource(dependencies, head, refs.main)
       if (versions.length === 0 && !bootstrap) bootstrap = await registerPackage(name, version, dependencies)
+      report(`Checking for conflicting npm stages for ${name}@${version}…`)
       if ((await listStages(run, name)).some(stage => stage.version === version)) throw new Error(`${name}@${version} is already staged. No upload attempted.`)
       await ensureTrust(name, dependencies, bootstrap)
+      report(`Starting release preparation for ${name}@${version} on GitHub Actions…`)
       const id = await dispatch(run, 'prepare', source, version, distTag)
       await requireSuccess(run, id, await waitForWorkflow(id, 'main', source, dependencies))
+      report(`Verifying the prepared release commit for ${name}@${version}…`)
       sha = (await remoteRefs(run, version)).release
       if (!sha) throw new Error(`Preparation did not create ${releaseBranch}.`)
       const pkg = await releasePackage(run, sha)
@@ -429,10 +451,13 @@ export async function publish(args: string[], dependencies: Dependencies) {
   }
   if (bootstrap) await cleanupBootstrap(bootstrap, dependencies)
   if (!published || refs.release) {
+    report('Rechecking the release refs and checkout before cleanup…')
     await verifyPromotion(run, version, sha)
     if (await checkCheckout(run) !== source) throw new Error('The checkout changed. Release published; retry cleanup with jibidi current.')
+    report('Fast-forwarding local main to origin/main…')
     await run('git', ['merge', '--ff-only', 'origin/main'])
     const ref = `refs/heads/${releaseBranch}`
+    report(`Deleting the temporary ${releaseBranch} branch from origin…`)
     await run('git', ['push', `--force-with-lease=${ref}:${sha}`, 'origin', `:${ref}`])
   }
   await ensureGithubRelease(dependencies, name, version, sha, published)
@@ -451,6 +476,7 @@ async function githubReleaseUrl(run: Run, tag: string): Promise<string | undefin
 async function ensureGithubRelease(dependencies: Dependencies, name: string, version: string, sha: string, confirmFirst: boolean) {
   const { run, confirm, report } = dependencies
   const tag = `v${version}`
+  report(`Checking for an existing GitHub release for ${tag}…`)
   const existing = await githubReleaseUrl(run, tag)
   if (existing) {
     report(`GitHub release already exists: ${existing}`)
