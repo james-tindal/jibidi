@@ -202,6 +202,7 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
   }
   const dependencies: Deps = {
     run, installWorkflow,
+    captureTrust() { assert.fail('Unexpected interactive trust lookup') },
     package: async () => JSON.parse(await readFile(join(checkout, 'package.json'), 'utf8')),
     async confirm(message) { state.prompts.push(message); return true },
     report(message) { state.reports.push(message) },
@@ -279,6 +280,32 @@ test('first publication preserves the bootstrap until registry confirmation and 
   assert.equal(await f.git('config', '--local', '--default', '', '--get', 'jibidi.bootstrap'), '')
   assert.equal(await f.git('rev-parse', 'HEAD'), f.state.sha)
 })
+
+for (const scenario of ['matching publisher', 'no publishers', 'lost capture'] as const) {
+  test(`interactive trust lookup after EOTP: ${scenario}`, async t => {
+    const f = await fixture(t)
+    f.state.trusted = scenario === 'matching publisher'
+    f.dependencies.run = async (file, args) => {
+      if (file === 'npm' && args[0] === 'trust') {
+        throw Object.assign(new Error('Authentication required'), { stderr: 'npm error code EOTP\n' })
+      }
+      return f.run(file, args)
+    }
+    f.dependencies.captureTrust = args => {
+      assert.deepEqual(args, ['trust', 'list', 'example-package', '--json'])
+      if (scenario === 'lost capture') return ''
+      if (scenario === 'no publishers') return '[]'
+      return JSON.stringify(['{"type":"gitlab"}', '{"type":"github","repository":"owner/project","file":"publish.yml","permissions":["createStagedPackage"]}'])
+    }
+    if (scenario === 'lost capture') {
+      await assert.rejects(f.release('patch'), /Could not capture npm trust list/)
+      assert.deepEqual(f.state.events, [])
+    } else {
+      await f.release('patch')
+      assert.equal(f.state.events.includes('trust'), scenario === 'no publishers')
+    }
+  })
+}
 
 test('a saved bootstrap retries interactive trust without listing publishers or registering twice', async t => {
   const f = await fixture(t)

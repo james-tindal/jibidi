@@ -19,6 +19,7 @@ type Dependencies = {
   report: (message: string) => void
   sleep: (milliseconds: number) => Promise<void>
   interactiveNpm: (args: string[]) => void
+  captureTrust: (args: string[]) => string | null
   installWorkflow: () => Promise<void>
   stageId: (runId: number) => Promise<string>
   package: () => Promise<Package>
@@ -156,8 +157,33 @@ async function githubOrigin(run: Run) {
   return match[1]
 }
 
-async function hasPublisher(run: Run, name: string, repo: string) {
-  const output = (await run('npm', ['trust', 'list', name, '--json'])).trim()
+// npm needs both terminals for 2FA. Mirror only publisher output, not buffered
+// browser authentication URLs. The final flush distinguishes [] from a lost pipe.
+const trustListener = `
+  import { writeSync } from 'node:fs'
+  const records = []
+  process.on('output', (kind, data) => {
+    if (kind === 'standard' && data !== undefined) records.push(data)
+    if (kind === 'flush' && data?.json) writeSync(3, JSON.stringify(records))
+  })
+`
+
+async function hasPublisher({ run, captureTrust }: Dependencies, name: string, repo: string) {
+  const args = ['trust', 'list', name, '--json']
+  let output: string
+  try {
+    output = (await run('npm', args)).trim()
+  } catch (error) {
+    if (!(error instanceof Error && 'stderr' in error && typeof error.stderr === 'string'
+      && /^npm error code EOTP$/m.test(error.stderr))) throw error
+    const captured = captureTrust(args)
+    if (!captured) throw new Error('Could not capture npm trust list. Trust configuration unchanged.')
+    const records: unknown = JSON.parse(captured)
+    if (!Array.isArray(records) || !records.every(record => typeof record === 'string' && record.trim().startsWith('{'))) {
+      throw new Error('Unexpected npm trust list output. Trust configuration unchanged.')
+    }
+    output = records.join('\n')
+  }
   // npm prints separate pretty-printed objects, not an array, for multiple publishers.
   const publishers: { type: string; repository: string; file: string; environment?: string; permissions?: string[] }[] =
     output ? JSON.parse(`[${output.replace(/}\s*\n\s*{/g, '},{')}]`).flat() : []
@@ -172,7 +198,7 @@ async function ensureTrust(name: string, dependencies: Dependencies, bootstrap?:
   const saved = (await run('git', ['config', '--local', '--default', '', '--get', 'jibidi.publisher'])).trim()
   if (saved === publisher) return
   // A new package has no prior publisher. Listing trust can itself require interactive 2FA.
-  if (bootstrap || !await hasPublisher(run, name, repo)) {
+  if (bootstrap || !await hasPublisher(dependencies, name, repo)) {
     dependencies.report('Configuring trusted publishing…')
     interactiveNpm(['trust', 'github', name, '--repo', repo, '--file', 'publish.yml', '--allow-stage-publish', '--yes'])
   }
@@ -463,6 +489,19 @@ async function main() {
         await writeFile('.github/workflows/publish.yml', await readFile(new URL('./publish.yml', import.meta.url)))
       },
       package: async () => JSON.parse(await readFile('package.json', 'utf8')),
+      captureTrust(args) {
+        terminal.pause()
+        const preload = `--import=data:text/javascript,${encodeURIComponent(trustListener)}`
+        const result = spawnSync('npm', args, {
+          stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
+          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} ${preload}` },
+          encoding: 'utf8',
+        })
+        terminal.resume()
+        if (result.error) throw result.error
+        if (result.status !== 0) throw new Error(`npm trust list failed (${result.signal ?? result.status}).`)
+        return result.output[3]
+      },
       interactiveNpm(args) {
         terminal.pause()
         const result = spawnSync('npm', args, { stdio: 'inherit' })
