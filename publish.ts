@@ -140,11 +140,11 @@ async function checkWorkflow(run: Run, sha: string) {
   }
 }
 
-async function prepareSource(dependencies: Dependencies, head: string, main: string) {
+type Checkout = { head: string; behind: number; ahead: number }
+
+async function prepareSource(dependencies: Dependencies, { head, behind, ahead }: Checkout, main: string) {
   const { run, confirm, report } = dependencies
   const git = (...args: string[]) => run('git', args)
-  await git('fetch', '--no-tags', 'origin', 'main')
-  const [behind, ahead] = (await git('rev-list', '--left-right', '--count', `${main}...${head}`)).trim().split(/\s+/).map(Number)
   if (behind) throw new Error(`HEAD is missing ${behind} commits from origin/main. Reconcile the branches before releasing.`)
   if (ahead && !await confirm(`${ahead} commits are not on origin/main. Push them for this release?`)) throw new Error('Release cancelled.')
   if (await checkCheckout(run) !== head) throw new Error('The checkout changed during confirmation. Nothing pushed.')
@@ -395,17 +395,15 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
   report(`Published ${name}@${version}`)
 }
 
-async function recoverRelease(dependencies: Dependencies, refs: Refs, head: string, pkg: Package, published: boolean, bootstrap?: Bootstrap) {
+async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, behind, ahead }: Checkout, pkg: Package, published: boolean, bootstrap?: Bootstrap) {
   const { run, report, confirm, choose, interactiveNpm } = dependencies
   const { name, version } = pkg
   const sha = refs.release
   if (!sha) throw new Error('Missing pending release branch.')
   const git = (...args: string[]) => run('git', args)
   report(`Inspecting the unfinished release of ${name}@${version}…`)
-  await git('fetch', '--no-tags', 'origin', 'main')
   const parent = (await git('show', '-s', '--format=%P', sha)).trim()
   if (!parent || parent.includes(' ')) throw new Error('Expected a release commit with one parent.')
-  const [behind, ahead] = (await git('rev-list', '--left-right', '--count', `${refs.main}...${head}`)).trim().split(/\s+/).map(Number)
   const onMain = (await git('merge-base', sha, refs.main)).trim() === sha
   const base = onMain ? sha : parent
   const newer = Number(await git('rev-list', '--count', `${base}..${refs.main}`))
@@ -485,8 +483,16 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const { name } = current
   let version = targetVersion(versionArgs, current.version)
   if (versionParts(version).prerelease && !distTag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
-  report('Checking the Git checkout, GitHub and npm sign-ins, and npm version…')
+  report('Comparing local main with origin/main…')
   const head = await checkCheckout(run)
+  let refs = await remoteRefs(run, version)
+  await run('git', ['fetch', '--no-tags', 'origin', 'main'])
+  const [behind, ahead] = (await run('git', ['rev-list', '--left-right', '--count', `${refs.main}...${head}`])).trim().split(/\s+/).map(Number)
+  if (behind && ahead) {
+    throw new Error(`Local main and origin/main have diverged.\n\n  Local only:   ${ahead} commits\n  Remote only:  ${behind} commits\n\nResolve the divergence before publishing.\nNo changes made.`)
+  }
+  const checkout = { head, behind, ahead }
+  report('Checking GitHub and npm sign-ins and the npm version…')
   await run('gh', ['auth', 'status'])
   await run('npm', ['whoami'])
   const [major, minor] = (await run('npm', ['--version'])).trim().split('.').map(Number)
@@ -494,7 +500,6 @@ export async function publish(args: string[], dependencies: Dependencies) {
   report(`Checking published versions of ${name} and looking for a pending release…`)
   const versions = await publishedVersions(run, name)
   let bootstrap = await savedBootstrap(run)
-  let refs = await remoteRefs(run, version)
   const pending = refs.release ? await releasePackage(run, refs.release) : undefined
   const pendingVersion = pending?.version ?? bootstrap?.version
   if (pendingVersion && pendingVersion !== version) {
@@ -504,7 +509,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
     report(`Requested ${version}, but ${name}@${pendingVersion} is unfinished.`)
     version = pendingVersion
     const updated = await remoteRefs(run, version)
-    if (updated.release !== refs.release) throw new Error('The release branch changed during confirmation.')
+    if (updated.release !== refs.release || updated.main !== refs.main) throw new Error('Remote branches changed during preflight. Retry the release.')
     refs = updated
   }
   if (bootstrap && (bootstrap.name !== name || bootstrap.version !== version)) throw new Error(`Finish bootstrapping ${bootstrap.name}@${bootstrap.version} first.`)
@@ -514,7 +519,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
   let sha = refs.release
   let source = head
   if (pending) {
-    const action = await recoverRelease(dependencies, refs, head, pending, published, bootstrap)
+    const action = await recoverRelease(dependencies, refs, checkout, pending, published, bootstrap)
     if (action === 'exit' || action === 'cancel') return
     if (action === 'restart') {
       const tag = pending.publishConfig?.tag
@@ -534,8 +539,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
     if (refs.tag) throw new Error(`Origin tag v${version} already identifies ${short(refs.tag)}. Nothing changed.`)
     if (!sha) {
       if (!await confirm(`Publish ${name}@${version} to npm?`)) throw new Error('Release cancelled.')
-      report('Checking release source against origin/main…')
-      source = await prepareSource(dependencies, head, refs.main)
+      source = await prepareSource(dependencies, checkout, refs.main)
       if (versions.length === 0 && !bootstrap) bootstrap = await registerPackage(name, version, dependencies)
       report(`Checking for conflicting npm stages for ${name}@${version}…`)
       if ((await listStages(run, name)).some(stage => stage.version === version)) throw new Error(`${name}@${version} is already staged. No upload attempted.`)
