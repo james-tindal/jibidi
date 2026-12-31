@@ -19,7 +19,7 @@ type Choice = { action: RecoveryAction; label: string }
 type Dependencies = {
   choose: (choices: Choice[]) => Promise<RecoveryAction>
   run: Run
-  confirm: (message: string) => Promise<boolean>
+  confirm: (message: string, defaultYes?: boolean) => Promise<boolean>
   report: (message: string) => void
   sleep: (milliseconds: number) => Promise<void>
   interactiveNpm: (args: string[]) => void
@@ -353,6 +353,8 @@ async function verifyPromotion(run: Run, version: string, sha: string) {
   await run('git', ['merge-base', '--is-ancestor', sha, refs.main])
 }
 
+class ApprovalFailed extends Error {}
+
 async function stageAndApprove(name: string, version: string, sha: string, justPrepared: boolean, dependencies: Dependencies) {
   const { run, report, confirm, interactiveNpm } = dependencies
   report(`Looking for the staging workflow for ${name}@${version} at ${short(sha)}…`)
@@ -384,13 +386,30 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     report('Checking the npm stage ID against the GitHub Actions artifact…')
     if ((await dependencies.stageId(id)).trim() !== stageId) throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
   }
-  report(`Checking that ${short(sha)} can advance origin/main and create v${version}…`)
-  await verifyPending(run, version, sha)
-  report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
-  interactiveNpm(['stage', 'approve', stageId])
-  report(`Confirming publication of ${name}@${version} on npm…`)
-  if (!(await publishedVersions(run, name)).includes(version)) {
-    throw new Error(`npm has not confirmed publication of ${name}@${version}. Release refs left intact. Retry with jibidi current.`)
+  for (;;) {
+    report(`Checking that ${short(sha)} can advance origin/main and create v${version}…`)
+    await verifyPending(run, version, sha)
+    report(`Approving ${name}@${version} (${stageId}). Complete npm's 2FA prompt.`)
+    try {
+      interactiveNpm(['stage', 'approve', stageId])
+    } catch (error) {
+      if (!(error instanceof ApprovalFailed)) throw error
+      report(`${error.message} Checking publication and stage status on npm…`)
+      if ((await publishedVersions(run, name)).includes(version)) break
+      if (selectStage(await listStages(run, name), name, version) !== stageId) {
+        throw new Error(`The npm stage for ${name}@${version} changed. Approval not retried.`)
+      }
+      report(`npm approval did not complete. Authentication may have timed out.\n${name}@${version} is staged but not published.`)
+      if (!await confirm('Retry approval now?', true)) {
+        throw new Error(`To resume later, run the same publish command and choose “Approve the staged package”.`)
+      }
+      continue
+    }
+    report(`Confirming publication of ${name}@${version} on npm…`)
+    if (!(await publishedVersions(run, name)).includes(version)) {
+      throw new Error(`npm has not confirmed publication of ${name}@${version}. Release refs left intact. Retry with jibidi current.`)
+    }
+    break
   }
   report(`Published ${name}@${version}`)
 }
@@ -650,7 +669,10 @@ async function main() {
           if (choice) return choice.action
         }
       },
-      confirm: async message => /^(y|yes)$/i.test((await terminal.question(`${message} [y/N] `)).trim()),
+      async confirm(message, defaultYes = false) {
+        const answer = (await terminal.question(`${message} ${defaultYes ? '[Y/n]' : '[y/N]'} `)).trim()
+        return answer === '' ? defaultYes : /^(y|yes)$/i.test(answer)
+      },
       report(message) {
         if (message === previous) return
         previous = message
@@ -680,6 +702,9 @@ async function main() {
         const result = spawnSync('npm', args, { stdio: 'inherit' })
         terminal.resume()
         if (result.error) throw result.error
+        if (result.status && args[0] === 'stage' && args[1] === 'approve') {
+          throw new ApprovalFailed(`npm stage approve exited with status ${result.status}.`)
+        }
         if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed (${result.signal ?? result.status}). Retry with jibidi current.`)
       },
     })
