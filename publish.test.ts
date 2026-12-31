@@ -383,6 +383,7 @@ test('failed staging leaves main and the tag untouched; current retries against 
   assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
   f.state.stageFailure = false
   await f.release('current')
+  assert.match(f.state.reports.join('\n'), /GitHub Actions did not finish staging successfully/)
   assert.equal(f.state.prepareRuns, 1)
   assert.equal(f.state.stageRuns, 2)
   assert.deepEqual(f.state.approvals, ['ci-stage'])
@@ -463,7 +464,11 @@ test('recovery restarts from updated source when main has moved since staging', 
   const fixed = await f.git('rev-parse', 'HEAD')
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['restart', 'cancel', 'exit'])
-    assert.match(f.state.reports.join('\n'), /1 later commits on origin\/main, 1 local-only commits/)
+    const explanation = f.state.reports.join('\n')
+    assert.match(explanation, /staged source excludes 2 commits from local main/)
+    assert.match(explanation, /staged source excludes 1 commit from origin\/main/)
+    assert.match(explanation, /Local main is 1 commit ahead of origin\/main/)
+    assert.match(explanation, /Rebuilding from local main would include 2 commits/)
     return 'restart'
   }
   f.dependencies.confirm = async prompt => {
@@ -482,12 +487,67 @@ test('recovery restarts from updated source when main has moved since staging', 
   assert.deepEqual(f.state.events.slice(-7), ['reject release', 'prepare', 'dispatch stage', 'stage', 'approve', 'promote', 'release'])
 })
 
+test('recovery explains what approval and rebuilding mean for unpushed commits before asking', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  await f.git('commit', '--allow-empty', '-m', 'unpublished change')
+  f.dependencies.choose = async choices => {
+    assert.deepEqual(choices.map(choice => choice.action), ['resume', 'restart', 'cancel', 'exit'])
+    const explanation = f.state.reports.join('\n')
+    assert.match(explanation, /awaiting approval on npm/)
+    assert.match(explanation, /staged source matches origin\/main/)
+    assert.match(explanation, /Publishing this attempt would leave out 1 commit from local main/)
+    assert.match(explanation, /Rebuilding from local main would include 1 commit/)
+    assert.ok(explanation.includes(`git log --left-right --oneline ${f.initial.slice(0, 7)}...HEAD`))
+    assert.doesNotMatch(explanation, /unpublished change/)
+    return 'exit'
+  }
+  await f.release('patch')
+})
+
+test('recovery counts both sides of divergent source histories without counting the version bump', async t => {
+  const f = await fixture(t)
+  await f.git('commit', '--allow-empty', '-m', 'staged only')
+  await f.git('push', 'origin', 'main')
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  await f.git('checkout', '-B', 'main', f.initial)
+  await f.git('commit', '--allow-empty', '-m', 'replacement')
+  await f.git('commit', '--allow-empty', '-m', 'second replacement')
+  await f.git('push', '--force-with-lease', 'origin', 'main')
+  f.dependencies.choose = async choices => {
+    assert.deepEqual(choices.map(choice => choice.action), ['restart', 'cancel', 'exit'])
+    const explanation = f.state.reports.join('\n')
+    assert.match(explanation, /staged source includes 1 commit missing from both local main and origin\/main/)
+    assert.match(explanation, /staged source excludes 2 commits from both local main and origin\/main/)
+    assert.match(explanation, /Rebuilding from local main would include 2 commits missing from the staged source and leave out 1 commit missing from local main/)
+    return 'exit'
+  }
+  await f.release('patch')
+})
+
+test('validation recovery explains the wait rather than promising immediate approval', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('patch'), /approval interrupted/)
+  f.state.stages[0].status = 'validating'
+  f.dependencies.choose = async choices => {
+    assert.match(f.state.reports.join('\n'), /npm is checking example-package@1.2.4/)
+    assert.match(choices[0].label, /Wait for npm validation/)
+    return 'exit'
+  }
+  await f.release('patch')
+})
+
 test('exit and declined cancellation leave the pending stage and release branch intact', async t => {
   const f = await fixture(t)
   f.state.approvalFailure = true
   await assert.rejects(f.release('patch'), /approval interrupted/)
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['resume', 'cancel', 'exit'])
+    assert.match(f.state.reports.join('\n'), /staged source matches both local main and origin\/main/)
+    assert.doesNotMatch(f.state.reports.join('\n'), /git log/)
     return 'exit'
   }
   await f.release('patch')
@@ -520,7 +580,8 @@ test('a published release only offers completion or exit', async t => {
   await assert.rejects(f.release('patch'), /failed in CI/)
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['resume', 'exit'])
-    assert.match(f.state.reports.join('\n'), /npm: Published/)
+    assert.match(f.state.reports.join('\n'), /already published on npm/)
+    assert.match(f.state.reports.join('\n'), /GitHub still needs to update main and create the tag v1\.2\.4/)
     return 'exit'
   }
   await f.release('patch')
