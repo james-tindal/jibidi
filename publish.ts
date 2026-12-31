@@ -439,11 +439,11 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
       throw new Error(`No matching workflow artifact for ${name}@${version} (${stage.id}). No changes made.`)
     }
     if (parent === refs.main && (!stage || ['validating', 'staged'].includes(stage.status))) {
-      choices.push({ action: 'resume', label: stage ? `Approve the existing package from ${short(sha)} without rebuilding` : `Stage and approve the prepared commit ${short(sha)}` })
+      choices.push({ action: 'resume', label: stage ? 'Approve the staged package' : `Stage and approve the prepared commit ${short(sha)}` })
     }
     if (!stage || stage.status === 'staged') {
       if (!behind && (newer || ahead)) choices.push({ action: 'restart', label: `Discard this attempt and rebuild ${version} from local main` })
-      choices.push({ action: 'cancel', label: 'Cancel this unpublished release without rebuilding' })
+      choices.push({ action: 'cancel', label: 'Cancel this release' })
     }
   }
   choices.push({ action: 'exit', label: 'Exit without making changes' })
