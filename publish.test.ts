@@ -81,7 +81,7 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
     events: [] as string[], prompts: [] as string[], reports: [] as string[],
     base: '', sha: '', version: '', artifact: 'ci-stage', releases: [] as string[],
     stageFailure: false, promotionFailure: false, approvalFailure: false, rejectFailure: false,
-    releaseFailure: false, publishedVisible: true, race: '', runSha: '',
+    releaseFailure: false, race: '', runSha: '',
     ready: false, staged: false, promoted: false, stageRuns: 0, prepareRuns: 0,
   }
   const entry = (id: string, version: string): Stage => ({ id, version, packageName: name, status: 'staged' })
@@ -235,7 +235,7 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, ins
         if (state.approvalFailure) throw new Error('approval interrupted')
         state.events.push('approve')
         state.approvals.push(args[2])
-        if (state.publishedVisible) state.versions.push(state.version)
+        state.versions.push(state.version)
       }
       state.stages = state.stages.filter(stage => stage.id !== args[2])
     },
@@ -261,25 +261,23 @@ for (const [args, expected] of [
     assert.equal(await f.git('status', '--porcelain'), '')
     assert.equal(await f.git('log', '-1', '--format=%s'), `v${expected}`)
     assert.deepEqual(f.state.events, ['prepare', 'dispatch stage', 'stage', 'approve', 'promote', 'release'])
+    assert.ok(!f.state.reports.includes('Waiting for the npm registry to reflect the new version…'))
     assert.equal((await f.dependencies.package()).publishConfig?.tag, args.slice(2)[0])
     assert.equal(f.state.releases[0], `release create v${expected} --verify-tag --title v${expected} --generate-notes ${expected.includes('-') ? '--prerelease ' : ''}--latest${args.length > 1 ? '=false' : ''}`)
   })
 }
 
-test('first publication preserves the bootstrap until registry confirmation and resumes interrupted cleanup', async t => {
+test('first publication preserves the bootstrap through approval and resumes interrupted cleanup', async t => {
   const f = await fixture(t, false)
   f.state.versions = []
   f.state.trusted = false
-  f.state.publishedVisible = false
-  await assert.rejects(f.release('major'), /not confirmed publication/)
-  assert.deepEqual(f.state.events, ['bootstrap', 'trust', 'prepare', 'dispatch stage', 'stage', 'approve'])
+  f.state.rejectFailure = true
+  await assert.rejects(f.release('major'), /rejection interrupted/)
+  assert.deepEqual(f.state.events, ['bootstrap', 'trust', 'prepare', 'dispatch stage', 'stage', 'approve', 'promote'])
   assert.equal(await f.git('log', '-1', '--format=%s'), 'add npm staging workflow')
   assert.equal((await f.dependencies.package()).version, '1.2.3')
   assert.equal(f.state.stages[0].id, 'temporary')
   assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
-  f.state.versions.push('2.0.0')
-  f.state.rejectFailure = true
-  await assert.rejects(f.release('current'), /rejection interrupted/)
   f.state.rejectFailure = false
   await f.release('current')
   assert.deepEqual(f.state.events.slice(-2), ['reject bootstrap', 'release'])
@@ -288,6 +286,48 @@ test('first publication preserves the bootstrap until registry confirmation and 
   assert.deepEqual(f.state.approvals, ['ci-stage'])
   assert.equal(await f.git('config', '--local', '--default', '', '--get', 'jibidi.bootstrap'), '')
   assert.equal(await f.git('rev-parse', 'HEAD'), f.state.sha)
+})
+
+test('GitHub and cleanup finish before waiting for npm to list the published version', async t => {
+  const f = await fixture(t)
+  let waits = 0
+  f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'view' && f.state.approvals.length) {
+      assert.equal(f.state.releases.length, 1)
+      assert.equal(await f.origin('branch', '--list', releaseBranch), '')
+      assert.ok(f.state.reports.includes('Release complete: example-package@1.2.4'))
+      if (waits < 3) return '["1.2.3"]'
+    }
+    return f.run(file, args)
+  }
+  f.dependencies.sleep = async ms => {
+    assert.equal(ms, 2000)
+    assert.ok(++waits <= 3)
+  }
+  await f.release('patch')
+  assert.equal(waits, 3)
+  assert.deepEqual(f.state.reports.slice(-4), [
+    'Release complete: example-package@1.2.4',
+    'GitHub: https://example.test/release',
+    'Waiting for the npm registry to reflect the new version…',
+    'Available on npm: https://www.npmjs.com/package/example-package/v/1.2.4',
+  ])
+})
+
+test('registry errors after approval surface after GitHub completion without approving again', async t => {
+  const f = await fixture(t)
+  f.dependencies.run = async (file, args) => {
+    if (file === 'npm' && args[0] === 'view' && f.state.approvals.length) throw new Error('registry unavailable')
+    return f.run(file, args)
+  }
+  await assert.rejects(f.release('patch'), /registry unavailable/)
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
+  assert.equal(await f.origin('rev-parse', 'main'), f.state.sha)
+  assert.equal(await f.origin('rev-parse', 'v1.2.4'), f.state.sha)
+  assert.equal(f.state.releases.length, 1)
+  f.dependencies.run = f.run
+  await f.release('current')
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
 })
 
 for (const outcome of ['staged', 'failed', 'replaced'] as const) {

@@ -397,7 +397,10 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     } catch (error) {
       if (!(error instanceof ApprovalFailed)) throw error
       report(`${error.message} Checking publication and stage status on npm…`)
-      if ((await publishedVersions(run, name)).includes(version)) break
+      if ((await publishedVersions(run, name)).includes(version)) {
+        report(`Published ${name}@${version}.`)
+        return
+      }
       if (selectStage(await listStages(run, name), name, version) !== stageId) {
         throw new Error(`The npm stage for ${name}@${version} changed. Approval not retried.`)
       }
@@ -407,13 +410,9 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
       }
       continue
     }
-    report(`Confirming publication of ${name}@${version} on npm…`)
-    if (!(await publishedVersions(run, name)).includes(version)) {
-      throw new Error(`npm has not confirmed publication of ${name}@${version}. Release refs left intact. Retry with jibidi current.`)
-    }
-    break
+    report(`Published ${name}@${version}.`)
+    return
   }
-  report(`Published ${name}@${version}`)
 }
 
 const commits = (count: number) => `${count} commit${count === 1 ? '' : 's'}`
@@ -651,7 +650,16 @@ export async function publish(args: string[], dependencies: Dependencies) {
     report(`Deleting the temporary ${releaseBranch} branch from origin…`)
     await run('git', ['push', `--force-with-lease=${ref}:${sha}`, 'origin', `:${ref}`])
   }
-  await ensureGithubRelease(dependencies, name, version, sha, published)
+  const url = await ensureGithubRelease(dependencies, name, version, sha, published)
+  report(`Release complete: ${name}@${version}`, 'heading')
+  report(`GitHub: ${url}`)
+  if (!published && !(await publishedVersions(run, name)).includes(version)) {
+    report('Waiting for the npm registry to reflect the new version…')
+    do {
+      await dependencies.sleep(2000)
+    } while (!(await publishedVersions(run, name)).includes(version))
+  }
+  report(`Available on npm: https://www.npmjs.com/package/${name}/v/${version}`)
 }
 
 async function githubReleaseUrl(run: Run, tag: string): Promise<string | undefined> {
@@ -670,10 +678,7 @@ async function ensureGithubRelease(dependencies: Dependencies, name: string, ver
   report(`GitHub release ${tag}`, 'heading')
   report('Checking for an existing GitHub release…')
   const existing = await githubReleaseUrl(run, tag)
-  if (existing) {
-    report(`GitHub release already exists: ${existing}`)
-    return
-  }
+  if (existing) return existing
   if (confirmFirst && !await confirm(`${name}@${version} is already published on npm. Create GitHub release ${tag} at ${short(sha)}? No npm upload and no tag change.`)) {
     throw new Error('Release cancelled. Nothing changed.')
   }
@@ -688,7 +693,7 @@ async function ensureGithubRelease(dependencies: Dependencies, name: string, ver
   report(`Creating GitHub release ${tag}`)
   try {
     const url = await run('gh', releaseArgs)
-    report(`GitHub release: ${url.trim()}`)
+    return url.trim()
   } catch (error) {
     throw new Error(`${name}@${version} is published on npm, but GitHub release creation failed: ${error instanceof Error ? error.message : String(error)}\nRetry only the GitHub release:\ngh ${releaseArgs.join(' ')}`, { cause: error })
   }
