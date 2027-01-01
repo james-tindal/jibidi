@@ -419,7 +419,7 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
 
 const commits = (count: number) => `${count} commit${count === 1 ? '' : 's'}`
 
-async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, behind, ahead }: Checkout, pkg: Package, published: boolean, bootstrap?: Bootstrap) {
+async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, behind, ahead }: Checkout, pkg: Package, published: boolean, rebase: boolean, bootstrap?: Bootstrap) {
   const { run, report, confirm, choose, interactiveNpm } = dependencies
   const { name, version } = pkg
   const sha = refs.release
@@ -495,9 +495,11 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
   if (onMain ? !published || refs.tag !== sha : refs.tag) throw new Error('The release branch, main and tag do not match the npm release state. No changes made.')
   if (!published && releaseUrl) throw new Error('A GitHub release already exists for this unpublished version. No changes made.')
   const choices: Choice[] = []
+  const rebaseLabel = rebase ? ` and rebase your ${ahead} local commit${ahead === 1 ? '' : 's'}` : ''
   if (published) {
     if (!onMain && parent !== refs.main) throw new Error('The package is already published on npm. Updating main to the release commit would overwrite newer work.')
-    choices.push({ action: 'resume', label: onMain ? 'Finish cleanup without republishing' : `Update main, create the tag v${version} and finish cleanup without republishing` })
+    const label = onMain ? 'Finish cleanup without republishing' : `Update main, create the tag v${version} and finish cleanup without republishing`
+    choices.push({ action: 'resume', label: rebase ? `Finish the release${rebaseLabel}` : label })
   } else {
     const id = await stagingRun(sha, false, dependencies)
     if (id) {
@@ -512,7 +514,8 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
       throw new Error(`No matching workflow artifact for ${name}@${version} (${stage.id}). No changes made.`)
     }
     if (parent === refs.main && (!stage || ['validating', 'staged'].includes(stage.status))) {
-      choices.push({ action: 'resume', label: !stage ? 'Build and stage the prepared source for approval' : stage.status === 'validating' ? 'Wait for npm validation, then publish the staged package' : 'Publish the staged package' })
+      const label = !stage ? 'Build and stage the prepared source for approval' : stage.status === 'validating' ? 'Wait for npm validation, then publish the staged package' : 'Publish the staged package'
+      choices.push({ action: 'resume', label: label + rebaseLabel })
     }
     if (!stage || stage.status === 'staged') {
       if (!behind && (remote.onlyBranch || ahead)) {
@@ -597,8 +600,9 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const published = versions.includes(version)
   let sha = refs.release
   let source = head
+  const rebase = !!sha && !refs.tag && ahead > 0 && (await run('git', ['merge-base', sha, head])).trim() !== sha
   if (pending) {
-    const action = await recoverRelease(dependencies, refs, checkout, pending, published, bootstrap)
+    const action = await recoverRelease(dependencies, refs, checkout, pending, published, rebase, bootstrap)
     if (action === 'exit' || action === 'cancel') return
     if (action === 'restart') {
       const tag = pending.publishConfig?.tag
@@ -639,9 +643,15 @@ export async function publish(args: string[], dependencies: Dependencies) {
     await stageAndApprove(name, version, sha, !refs.release, dependencies)
   }
   if (!refs.tag) {
+    await verifyPending(run, version, sha)
+    if (rebase) {
+      if (await checkCheckout(run) !== head) throw new Error('The checkout changed. Nothing rebased.')
+      report(`Rebasing local commits onto ${short(sha)}…`)
+      await run('git', ['rebase', '--onto', sha, refs.main])
+      source = await checkCheckout(run)
+    }
     report('Updating GitHub', 'heading')
     report(`Asking GitHub Actions to update main and create the tag v${version}…`)
-    await verifyPending(run, version, sha)
     const id = await dispatch(run, 'promote', sha, version)
     await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, `Updating main and creating v${version}`))
   }

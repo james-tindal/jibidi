@@ -467,6 +467,58 @@ for (const race of ['main', 'tag']) {
   })
 }
 
+test('published release recovery rebases local work only with consent and keeps it out of the tag', async t => {
+  const f = await fixture(t)
+  f.state.promotionFailure = true
+  await assert.rejects(f.release('patch'), /failed in CI/)
+  f.state.promotionFailure = false
+  for (const file of ['first', 'second']) {
+    await writeFile(join(f.checkout, file), file)
+    await f.git('add', file)
+    await f.git('commit', '-m', file)
+  }
+  const local = await f.git('rev-parse', 'HEAD')
+  f.dependencies.confirm = async message => {
+    assert.doesNotMatch(message, /rebase/i)
+    return true
+  }
+  f.dependencies.choose = async choices => {
+    assert.equal(choices[0].label, 'Finish the release and rebase your 2 local commits')
+    return 'exit'
+  }
+  await f.release()
+  assert.equal(await f.git('rev-parse', 'HEAD'), local)
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.equal(await f.origin('tag', '--list'), '')
+  assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
+  f.dependencies.choose = async () => 'resume'
+  await f.release()
+  assert.equal(await f.git('rev-parse', 'HEAD^^'), f.state.sha)
+  assert.equal(await f.git('log', '-2', '--format=%s'), 'second\nfirst')
+  assert.equal(await f.git('diff', '--name-only', local, 'HEAD'), 'package.json')
+  assert.equal(await f.origin('rev-parse', 'main'), f.state.sha)
+  assert.equal(await f.origin('rev-parse', 'v1.2.4'), f.state.sha)
+  assert.equal(await f.origin('branch', '--list', releaseBranch), '')
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
+  assert.equal(f.state.releases.length, 1)
+})
+
+test('a rebase conflict stops recovery before GitHub changes and can be aborted', async t => {
+  const f = await fixture(t)
+  f.state.promotionFailure = true
+  await assert.rejects(f.release('patch'), /failed in CI/)
+  f.state.promotionFailure = false
+  await writeFile(join(f.checkout, 'package.json'), JSON.stringify({ name: 'example-package', version: '1.2.3', description: 'local edit' }))
+  await f.git('commit', '-am', 'local metadata')
+  const local = await f.git('rev-parse', 'HEAD')
+  await assert.rejects(f.release(), /could not apply|CONFLICT/i)
+  assert.equal(await f.origin('rev-parse', 'main'), f.initial)
+  assert.equal(await f.origin('tag', '--list'), '')
+  assert.equal(await f.origin('rev-parse', releaseBranch), f.state.sha)
+  await f.git('rebase', '--abort')
+  assert.equal(await f.git('rev-parse', 'HEAD'), local)
+})
+
 test('failed promotion retries after publication without restaging or approving again', async t => {
   const f = await fixture(t)
   f.state.promotionFailure = true
@@ -561,7 +613,7 @@ test('recovery explains unpushed commits once before asking whether to publish o
     assert.match(explanation, /staged package matches origin\/main but excludes\s+1 commit from your local main/)
     assert.equal(explanation.match(/1 commit/g)?.length, 1)
     assert.deepEqual(explanation.match(/git log .*/g), ['git log --oneline origin/main..HEAD'])
-    assert.equal(choices[0].label, 'Publish the staged package')
+    assert.equal(choices[0].label, 'Publish the staged package and rebase your 1 local commit')
     assert.equal(choices[1].label, 'Cancel this release and start a new one from local main')
     assert.doesNotMatch(explanation, /unpublished change/)
     return 'exit'
