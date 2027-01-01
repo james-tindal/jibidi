@@ -465,16 +465,18 @@ test('recovery restarts from updated source when main has moved since staging', 
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['restart', 'cancel', 'exit'])
     const explanation = f.state.reports.join('\n')
-    assert.match(explanation, /staged source excludes 2 commits from local main/)
-    assert.match(explanation, /staged source excludes 1 commit from origin\/main/)
+    assert.match(explanation, /staged package excludes 2 commits from local main/)
+    assert.match(explanation, /staged package excludes 1 commit from origin\/main/)
     assert.match(explanation, /Local main is 1 commit ahead of origin\/main/)
-    assert.match(explanation, /Rebuilding from local main would include 2 commits/)
     return 'restart'
   }
   f.dependencies.confirm = async prompt => {
     if (prompt.includes('Proceed?')) {
-      assert.match(prompt, /Reject npm stage ci-stage/)
-      assert.match(prompt, /Delete jibidi\/release from GitHub/)
+      assert.deepEqual(f.state.reports.slice(-3), [
+        'Cancel the current release and start a new one?',
+        'The staged package will be discarded.',
+        'A new release of example-package@1.2.4 will use your local main.',
+      ])
     }
     return true
   }
@@ -487,7 +489,7 @@ test('recovery restarts from updated source when main has moved since staging', 
   assert.deepEqual(f.state.events.slice(-7), ['reject release', 'prepare', 'dispatch stage', 'stage', 'approve', 'promote', 'release'])
 })
 
-test('recovery explains what approval and rebuilding mean for unpushed commits before asking', async t => {
+test('recovery explains unpushed commits once before asking whether to publish or start over', async t => {
   const f = await fixture(t)
   f.state.approvalFailure = true
   await assert.rejects(f.release('patch'), /approval interrupted/)
@@ -495,11 +497,12 @@ test('recovery explains what approval and rebuilding mean for unpushed commits b
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['resume', 'restart', 'cancel', 'exit'])
     const explanation = f.state.reports.join('\n')
-    assert.match(explanation, /awaiting approval on npm/)
-    assert.match(explanation, /staged source matches origin\/main/)
-    assert.match(explanation, /Publishing this attempt would leave out 1 commit from local main/)
-    assert.match(explanation, /Rebuilding from local main would include 1 commit/)
-    assert.ok(explanation.includes(`git log --left-right --oneline ${f.initial.slice(0, 7)}...HEAD`))
+    assert.match(explanation, /Unfinished release: example-package@1\.2\.4\nAwaiting approval on npm\./)
+    assert.match(explanation, /staged package matches origin\/main but excludes\s+1 commit from your local main/)
+    assert.equal(explanation.match(/1 commit/g)?.length, 1)
+    assert.deepEqual(explanation.match(/git log .*/g), ['git log --oneline origin/main..HEAD'])
+    assert.equal(choices[0].label, 'Publish the staged package')
+    assert.equal(choices[1].label, 'Cancel this release and start a new one from local main')
     assert.doesNotMatch(explanation, /unpublished change/)
     return 'exit'
   }
@@ -519,9 +522,9 @@ test('recovery counts both sides of divergent source histories without counting 
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['restart', 'cancel', 'exit'])
     const explanation = f.state.reports.join('\n')
-    assert.match(explanation, /staged source includes 1 commit missing from both local main and origin\/main/)
-    assert.match(explanation, /staged source excludes 2 commits from both local main and origin\/main/)
-    assert.match(explanation, /Rebuilding from local main would include 2 commits missing from the staged source and leave out 1 commit missing from local main/)
+    assert.match(explanation, /staged package includes 1 commit missing from both local main and origin\/main/)
+    assert.match(explanation, /staged package excludes 2 commits from both local main and origin\/main/)
+    assert.match(explanation, /git log --left-right --oneline [a-f0-9]+\.\.\.HEAD/)
     return 'exit'
   }
   await f.release('patch')
@@ -546,7 +549,7 @@ test('exit and declined cancellation leave the pending stage and release branch 
   await assert.rejects(f.release('patch'), /approval interrupted/)
   f.dependencies.choose = async choices => {
     assert.deepEqual(choices.map(choice => choice.action), ['resume', 'cancel', 'exit'])
-    assert.match(f.state.reports.join('\n'), /staged source matches both local main and origin\/main/)
+    assert.match(f.state.reports.join('\n'), /staged package matches both local main and origin\/main/)
     assert.doesNotMatch(f.state.reports.join('\n'), /git log/)
     return 'exit'
   }

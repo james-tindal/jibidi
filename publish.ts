@@ -20,7 +20,7 @@ type Dependencies = {
   choose: (choices: Choice[]) => Promise<RecoveryAction>
   run: Run
   confirm: (message: string, defaultYes?: boolean) => Promise<boolean>
-  report: (message: string) => void
+  report: (message: string, kind?: 'heading') => void
   sleep: (milliseconds: number) => Promise<void>
   interactiveNpm: (args: string[]) => void
   captureTrust: (args: string[]) => string | null
@@ -357,7 +357,8 @@ class ApprovalFailed extends Error {}
 
 async function stageAndApprove(name: string, version: string, sha: string, justPrepared: boolean, dependencies: Dependencies) {
   const { run, report, confirm, interactiveNpm } = dependencies
-  report(`Looking for the staging workflow for ${name}@${version} at ${short(sha)}…`)
+  report(`Staging ${name}@${version}`, 'heading')
+  report(`Looking for the staging workflow at ${short(sha)}…`)
   let id = await stagingRun(sha, justPrepared, dependencies)
   const previous = id ? await waitForWorkflow(id, releaseBranch, sha, dependencies) : undefined
   report(`Checking npm for a staged ${name}@${version}…`)
@@ -386,6 +387,7 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
     report('Checking the npm stage ID against the GitHub Actions artifact…')
     if ((await dependencies.stageId(id)).trim() !== stageId) throw new Error(`Stage ID for ${name}@${version} does not match workflow ${id}. No approval attempted.`)
   }
+  report('Publishing to npm', 'heading')
   for (;;) {
     report(`Checking that ${short(sha)} can advance origin/main and create v${version}…`)
     await verifyPending(run, version, sha)
@@ -401,7 +403,7 @@ async function stageAndApprove(name: string, version: string, sha: string, justP
       }
       report(`npm approval did not complete. Authentication may have timed out.\n${name}@${version} is staged but not published.`)
       if (!await confirm('Retry approval now?', true)) {
-        throw new Error(`To resume later, run the same publish command and choose “Approve the staged package”.`)
+        throw new Error(`To resume later, run the same publish command and choose “Publish the staged package”.`)
       }
       continue
     }
@@ -422,7 +424,6 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
   const sha = refs.release
   if (!sha) throw new Error('Missing pending release branch.')
   const git = (...args: string[]) => run('git', args)
-  report(`Inspecting the unfinished release of ${name}@${version}…`)
   const parent = (await git('show', '-s', '--format=%P', sha)).trim()
   if (!parent || parent.includes(' ')) throw new Error('Expected a release commit with one parent.')
   const onMain = (await git('merge-base', sha, refs.main)).trim() === sha
@@ -439,40 +440,56 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
   const stage = stages.length ? matchingStage(stages, name, version) : undefined
   const releaseUrl = await githubReleaseUrl(run, `v${version}`)
   const release = `${name}@${version}`
+  report(`Unfinished release: ${release}`, 'heading')
   const summary: string[] = []
   if (published) {
-    summary.push(`${release} is already published on npm. It will not be published again.`)
+    summary.push('This version is already published on npm. It will not be published again.')
     if (!onMain) summary.push(`GitHub still needs to update main and create the tag v${version}.`)
     summary.push(`The temporary release branch still needs to be removed.${releaseUrl ? '' : ' The GitHub release has not been created yet.'}`)
   } else if (!stage) {
-    summary.push(`${release} has been prepared but not published. There is no package awaiting approval on npm.`)
+    summary.push('The release is prepared, but no package is awaiting approval on npm.')
   } else if (stage.status === 'validating') {
     summary.push(`npm is checking ${release}. It cannot be published until validation finishes.`)
   } else if (stage.status === 'staged') {
-    summary.push(`${release} is awaiting approval on npm. It has not been published.`)
+    summary.push('Awaiting approval on npm.')
   } else {
     summary.push(`${release} is not published. npm reports “${stage.status}” instead of a package ready for approval.`)
   }
-  const source = published ? 'published' : stage ? 'staged' : 'prepared'
+  const source = published ? 'published package' : stage ? 'staged package' : 'prepared release'
+  const inspection: string[] = []
+  summary.push('')
   const describe = (comparison: typeof remote, branch: string, ref: string) => {
     const { base, onlySource, onlyBranch } = comparison
     if (!onlySource && !onlyBranch) {
-      summary.push(`The ${source} source matches ${branch}.`)
+      summary.push(`The ${source} matches ${branch}.`)
       return
     }
-    if (onlySource) summary.push(`The ${source} source includes ${commits(onlySource)} missing from ${branch}.`)
-    if (onlyBranch) summary.push(`The ${source} source excludes ${commits(onlyBranch)} from ${branch}.`)
-    summary.push(`Inspect differences (< ${source} source, > ${branch}): git log --left-right --oneline ${short(base)}...${ref}`)
+    if (onlySource) summary.push(`The ${source} includes ${commits(onlySource)} missing from ${branch}.`)
+    if (onlyBranch) summary.push(`The ${source} excludes ${commits(onlyBranch)} from ${branch}.`)
+    if (onlySource && onlyBranch) {
+      inspection.push(`Inspect differences (< ${source}, > ${branch}):`, `  git log --left-right --oneline ${short(base)}...${ref}`)
+    } else {
+      const range = onlyBranch ? `${short(base)}..${ref}` : `${ref}..${short(base)}`
+      inspection.push(`Inspect changes relative to ${branch}:`, `  git log --oneline ${range}`)
+    }
   }
   if (head === refs.main) {
     describe(local, 'both local main and origin/main', 'HEAD')
+  } else if (parent === refs.main && ahead) {
+    summary.push(`The ${source} matches origin/main but excludes`, `${commits(ahead)} from your local main.`)
+    inspection.push('Inspect changes:', '  git log --oneline origin/main..HEAD')
+  } else if (head === parent && !onMain) {
+    summary.push(`The ${source} matches local main but excludes ${commits(behind)} from origin/main.`)
+    inspection.push('Inspect changes:', '  git log --oneline HEAD..origin/main')
   } else {
     describe(local, 'local main', 'HEAD')
     describe(remote, 'origin/main', 'origin/main')
-    summary.push(`Local main is ${ahead ? `${commits(ahead)} ahead of` : `${commits(behind)} behind`} origin/main. Inspect: git log --left-right --oneline origin/main...HEAD`)
+    summary.push(`Local main is ${ahead ? `${commits(ahead)} ahead of` : `${commits(behind)} behind`} origin/main.`)
+    inspection.push('Inspect local and remote changes:', '  git log --left-right --oneline origin/main...HEAD')
   }
   if (!published && parent !== refs.main) summary.push('The release was prepared from a different commit than the current origin/main. This attempt cannot be published as it stands.')
   if (bootstrap) summary.push('The temporary npm registration package is separate and will not be published.')
+  if (inspection.length) summary.push('', ...inspection)
   report(summary.join('\n'))
   if (onMain ? !published || refs.tag !== sha : refs.tag) throw new Error('The release branch, main and tag do not match the npm release state. No changes made.')
   if (!published && releaseUrl) throw new Error('A GitHub release already exists for this unpublished version. No changes made.')
@@ -494,18 +511,12 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
       throw new Error(`No matching workflow artifact for ${name}@${version} (${stage.id}). No changes made.`)
     }
     if (parent === refs.main && (!stage || ['validating', 'staged'].includes(stage.status))) {
-      if (local.onlyBranch) report(`Publishing this attempt would leave out ${commits(local.onlyBranch)} from local main.`)
-      choices.push({ action: 'resume', label: !stage ? 'Build and stage the prepared source for approval' : stage.status === 'validating' ? 'Wait for npm validation, then approve the staged package' : 'Approve the staged package' })
+      choices.push({ action: 'resume', label: !stage ? 'Build and stage the prepared source for approval' : stage.status === 'validating' ? 'Wait for npm validation, then publish the staged package' : 'Publish the staged package' })
     }
     if (!stage || stage.status === 'staged') {
       if (!behind && (remote.onlyBranch || ahead)) {
-        const differences = []
-        if (local.onlyBranch) differences.push(`include ${commits(local.onlyBranch)} missing from the ${source} source`)
-        if (local.onlySource) differences.push(`leave out ${commits(local.onlySource)} missing from local main`)
-        if (differences.length) report(`Rebuilding from local main would ${differences.join(' and ')}.`)
-        choices.push({ action: 'restart', label: `Discard this attempt and rebuild ${version} from local main` })
+        choices.push({ action: 'restart', label: 'Cancel this release and start a new one from local main' })
       }
-      report(stage ? 'Cancelling rejects the staged package and removes the temporary release branch.' : 'Cancelling removes the temporary release branch.')
       choices.push({ action: 'cancel', label: 'Cancel this release' })
     }
   }
@@ -513,13 +524,10 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
   const action = await choose(choices)
   if (!choices.some(choice => choice.action === action)) throw new Error('Invalid recovery choice.')
   if (action === 'exit' || action === 'resume') return action
-  const changes = [
-    ...(stage ? [`Reject npm stage ${stage.id} for ${name}@${version}.`] : []),
-    `Delete ${releaseBranch} from GitHub.`,
-    ...(bootstrap ? ['Keep the temporary npm registration stage.'] : []),
-    ...(action === 'restart' ? [`Start a fresh release of ${name}@${version}.`] : []),
-  ]
-  if (!await confirm(`${changes.join('\n')}\nProceed?`)) return 'exit'
+  report(action === 'restart' ? 'Cancel the current release and start a new one?' : `Cancel the release of ${release}?`, 'heading')
+  report(stage ? 'The staged package will be discarded.' : 'The prepared release will be discarded.')
+  if (action === 'restart') report(`A new release of ${release} will use your local main.`)
+  if (!await confirm('Proceed?')) return 'exit'
   if (await checkCheckout(run) !== head || (await publishedVersions(run, name)).includes(version)) throw new Error('The checkout or publication changed. Stopping recovery.')
   const latest = await remoteRefs(run, version)
   if (latest.main !== refs.main || latest.release !== sha || latest.tag !== refs.tag || await githubReleaseUrl(run, `v${version}`)) {
@@ -546,7 +554,8 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const { name } = current
   let version = targetVersion(versionArgs, current.version)
   if (versionParts(version).prerelease && !distTag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
-  report('Comparing local main with origin/main…')
+  report('Checking release prerequisites…', 'heading')
+  report('Comparing local main with origin/main')
   const head = await checkCheckout(run)
   let refs = await remoteRefs(run, version)
   await run('git', ['fetch', '--no-tags', 'origin', 'main'])
@@ -555,12 +564,13 @@ export async function publish(args: string[], dependencies: Dependencies) {
     throw new Error(`Local main and origin/main have diverged.\n\n  Local only:   ${commits(ahead)}\n  Remote only:  ${commits(behind)}\n\nInspect differences (< origin/main, > local main): git log --left-right --oneline origin/main...HEAD\nResolve the divergence before publishing.\nNo changes made.`)
   }
   const checkout = { head, behind, ahead }
-  report('Checking GitHub and npm sign-ins and the npm version…')
+  report('Checking GitHub and npm authentication')
   await run('gh', ['auth', 'status'])
   await run('npm', ['whoami'])
+  report('Checking npm version')
   const [major, minor] = (await run('npm', ['--version'])).trim().split('.').map(Number)
   if (major < 11 || (major === 11 && minor < 15)) throw new Error('Staged publishing requires npm 11.15.0 or later.')
-  report(`Checking published versions of ${name} and looking for a pending release…`)
+  report('Looking for unfinished releases')
   const versions = await publishedVersions(run, name)
   let bootstrap = await savedBootstrap(run)
   const pending = refs.release ? await releasePackage(run, refs.release) : undefined
@@ -602,6 +612,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
     if (refs.tag) throw new Error(`Origin tag v${version} already identifies ${short(refs.tag)}. Nothing changed.`)
     if (!sha) {
       if (!await confirm(`Publish ${name}@${version} to npm?`)) throw new Error('Release cancelled.')
+      report(`Preparing ${name}@${version}`, 'heading')
       source = await prepareSource(dependencies, checkout, refs.main)
       if (versions.length === 0 && !bootstrap) bootstrap = await registerPackage(name, version, dependencies)
       report(`Checking for conflicting npm stages for ${name}@${version}…`)
@@ -622,13 +633,15 @@ export async function publish(args: string[], dependencies: Dependencies) {
     await stageAndApprove(name, version, sha, !refs.release, dependencies)
   }
   if (!refs.tag) {
-    report(`${name}@${version} is published. Asking GitHub Actions to update main and create the tag v${version}…`)
+    report('Updating GitHub', 'heading')
+    report(`Asking GitHub Actions to update main and create the tag v${version}…`)
     await verifyPending(run, version, sha)
     const id = await dispatch(run, 'promote', sha, version)
     await requireSuccess(run, id, await waitForWorkflow(id, releaseBranch, sha, dependencies, `Updating main and creating v${version}`))
   }
   if (!published || refs.release) {
-    report('Checking main and the Git tag before cleanup…')
+    report('Cleaning up the release', 'heading')
+    report('Checking main and the Git tag…')
     await verifyPromotion(run, version, sha)
     if (bootstrap) await cleanupBootstrap(bootstrap, dependencies)
     if (await checkCheckout(run) !== source) throw new Error('The checkout changed. Release published; retry cleanup with jibidi current.')
@@ -654,7 +667,8 @@ async function githubReleaseUrl(run: Run, tag: string): Promise<string | undefin
 async function ensureGithubRelease(dependencies: Dependencies, name: string, version: string, sha: string, confirmFirst: boolean) {
   const { run, confirm, report } = dependencies
   const tag = `v${version}`
-  report(`Checking for an existing GitHub release for ${tag}…`)
+  report(`GitHub release ${tag}`, 'heading')
+  report('Checking for an existing GitHub release…')
   const existing = await githubReleaseUrl(run, tag)
   if (existing) {
     report(`GitHub release already exists: ${existing}`)
@@ -704,23 +718,24 @@ async function main() {
         }
       },
       async choose(choices) {
-        console.log('\nWhat would you like to do?')
+        console.log('\nWhat would you like to do?\n')
         choices.forEach(({ label }, index) => console.log(`  ${index + 1}. ${label}`))
         for (;;) {
-          const answer = (await terminal.question('Choose a number (Enter to exit): ')).trim()
+          const answer = (await terminal.question('\nChoose a number (Enter to exit): ')).trim()
           if (!answer) return 'exit'
           const choice = choices.find((_, index) => String(index + 1) === answer)
           if (choice) return choice.action
         }
       },
       async confirm(message, defaultYes = false) {
-        const answer = (await terminal.question(`${message} ${defaultYes ? '[Y/n]' : '[y/N]'} `)).trim()
+        const answer = (await terminal.question(`\n${message} ${defaultYes ? '[Y/n]' : '[y/N]'} `)).trim()
         return answer === '' ? defaultYes : /^(y|yes)$/i.test(answer)
       },
-      report(message) {
+      report(message, kind) {
         if (message === previous) return
+        if (kind === 'heading') console.log(`${previous ? '\n' : ''}${message}\n`)
+        else console.log(message.split('\n').map(line => line ? `  ${line}` : '').join('\n'))
         previous = message
-        console.log(message)
       },
       sleep: setTimeout,
       async installWorkflow() {
