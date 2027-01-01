@@ -267,6 +267,26 @@ for (const [args, expected] of [
   })
 }
 
+test('bare invocation shows usage without prompting when no release is pending', async t => {
+  const f = await fixture(t)
+  await f.release()
+  assert.equal(f.state.reports.at(-1), usage)
+  assert.deepEqual(f.state.prompts, [])
+  assert.deepEqual(f.state.events, [])
+})
+
+test('bare invocation resumes a pending prerelease without repeating the version or tag', async t => {
+  const f = await fixture(t)
+  f.state.approvalFailure = true
+  await assert.rejects(f.release('2.0.0-beta.1', '--tag', 'beta'), /approval interrupted/)
+  f.state.approvalFailure = false
+  await f.release()
+  assert.equal(f.state.stageRuns, 1)
+  assert.equal(f.state.version, '2.0.0-beta.1')
+  assert.equal((await f.dependencies.package()).publishConfig?.tag, 'beta')
+  assert.deepEqual(f.state.approvals, ['ci-stage'])
+})
+
 test('first publication preserves the bootstrap through approval and resumes interrupted cleanup', async t => {
   const f = await fixture(t, false)
   f.state.versions = []
@@ -750,7 +770,7 @@ test('packed npm bin runs through its installed symlink and uses the caller repo
   await exec(process.execPath, ['--input-type=module', '-e', "import 'jibidi/dist/stage.js'"], { cwd: consumer })
   await exec('npm', ['publish', '--dry-run', '--offline', tarball], { cwd: consumer })
   const bin = join(consumer, 'node_modules', '.bin', 'jibidi')
-  for (const args of [[], ['-h'], ['--help']]) {
+  for (const args of [['-h'], ['--help']]) {
     const help = await exec(bin, args, { cwd: consumer })
     assert.equal(help.stdout.trim(), usage)
     assert.equal(help.stderr, '')
@@ -761,6 +781,7 @@ test('packed npm bin runs through its installed symlink and uses the caller repo
   const nested = join(f.checkout, 'nested')
   await mkdir(nested)
   await writeFile(join(f.checkout, 'uncommitted.txt'), 'work in progress\n')
+  await assert.rejects(exec(bin, [], { cwd: nested }), /Uncommitted changes/)
   await assert.rejects(exec(bin, ['current'], { cwd: nested }), /Uncommitted changes/)
   assert.equal(await f.git('rev-parse', 'HEAD'), f.initial)
 })

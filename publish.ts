@@ -39,7 +39,9 @@ type Workflow = {
 type Refs = { main: string; release?: string; tag?: string }
 
 export const usage = `Usage:
-  jibidi current|major|minor|patch|<version> [--tag <name>]`
+  jibidi  (resume an unfinished release)
+  jibidi current|major|minor|patch|<version> [--tag <name>]
+  jibidi --help`
 
 const short = (sha: string) => sha.slice(0, 7)
 
@@ -548,11 +550,12 @@ async function recoverRelease(dependencies: Dependencies, refs: Refs, { head, be
 
 export async function publish(args: string[], dependencies: Dependencies) {
   const { run, confirm, report } = dependencies
-  const { versionArgs, distTag } = releaseOptions(args)
+  const requested = args.length ? releaseOptions(args) : undefined
+  const distTag = requested?.distTag
   const current = await dependencies.package()
   const { name } = current
-  let version = targetVersion(versionArgs, current.version)
-  if (versionParts(version).prerelease && !distTag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
+  let version = requested ? targetVersion(requested.versionArgs, current.version) : current.version
+  if (requested && versionParts(version).prerelease && !distTag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
   report('Checking release prerequisites…', 'heading')
   report('Comparing local main with origin/main')
   const head = await checkCheckout(run)
@@ -574,11 +577,15 @@ export async function publish(args: string[], dependencies: Dependencies) {
   let bootstrap = await savedBootstrap(run)
   const pending = refs.release ? await releasePackage(run, refs.release) : undefined
   const pendingVersion = pending?.version ?? bootstrap?.version
+  if (!requested && !pendingVersion) {
+    report(usage)
+    return
+  }
   if (pendingVersion && pendingVersion !== version) {
-    if (!['current', 'major', 'minor', 'patch'].includes(versionArgs[0])) {
+    if (requested && !['current', 'major', 'minor', 'patch'].includes(requested.versionArgs[0])) {
       throw new Error(`Finish the pending release ${pendingVersion} first.`)
     }
-    report(`Requested ${version}, but ${name}@${pendingVersion} is unfinished.`)
+    if (requested) report(`Requested ${version}, but ${name}@${pendingVersion} is unfinished.`)
     version = pendingVersion
     const updated = await remoteRefs(run, version)
     if (updated.release !== refs.release || updated.main !== refs.main) throw new Error('Remote branches changed during preflight. Retry the release.')
@@ -701,11 +708,11 @@ async function ensureGithubRelease(dependencies: Dependencies, name: string, ver
 
 async function main() {
   const args = process.argv.slice(2)
-  if (args.length === 0 || (args.length === 1 && ['-h', '--help'].includes(args[0]))) {
+  if (args.length === 1 && ['-h', '--help'].includes(args[0])) {
     console.log(usage)
     return
   }
-  targetVersion(releaseOptions(args).versionArgs, '0.0.0')
+  if (args.length) targetVersion(releaseOptions(args).versionArgs, '0.0.0')
   const root = (await exec('git', ['rev-parse', '--show-toplevel'])).stdout.trim()
   process.chdir(root)
   const terminal = createInterface({ input: process.stdin, output: process.stdout })
