@@ -729,6 +729,31 @@ test('refuses approval if the remote tag changed after staging', async t => {
   assert.deepEqual(f.state.approvals, [])
 })
 
+test('bare invocation can finish the missing GitHub release page after branch cleanup', async t => {
+  const f = await fixture(t)
+  f.state.releaseFailure = true
+  await assert.rejects(f.release('patch'), /GitHub release creation failed/)
+  assert.equal(await f.origin('branch', '--list', releaseBranch), '')
+  const refs = await f.origin('show-ref')
+  const events = [...f.state.events]
+  f.state.releaseFailure = false
+  f.dependencies.confirm = async message => assert.fail(`Unexpected confirmation: ${message}`)
+  f.dependencies.choose = async choices => {
+    assert.match(f.state.reports.at(-1), /Only the GitHub release page is missing/)
+    assert.deepEqual(choices.map(choice => choice.action), ['resume', 'exit'])
+    return 'exit'
+  }
+  await f.release()
+  assert.deepEqual(f.state.events, events)
+  f.dependencies.choose = async () => 'resume'
+  await f.release()
+  assert.deepEqual(f.state.events, [...events, 'release'])
+  assert.equal(await f.origin('show-ref'), refs)
+  f.dependencies.choose = async () => assert.fail('Release is already complete')
+  await f.release()
+  assert.equal(f.state.reports.at(-1), usage)
+})
+
 test('published release recovery never re-stages or recreates a missing tag', async t => {
   const f = await fixture(t)
   f.state.releaseFailure = true

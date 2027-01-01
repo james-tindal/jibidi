@@ -581,8 +581,17 @@ export async function publish(args: string[], dependencies: Dependencies) {
   const pending = refs.release ? await releasePackage(run, refs.release) : undefined
   const pendingVersion = pending?.version ?? bootstrap?.version
   if (!requested && !pendingVersion) {
-    report(usage)
-    return
+    if (!refs.tag || !versions.includes(version) || await githubReleaseUrl(run, `v${version}`)) {
+      report(usage)
+      return
+    }
+    report(`Unfinished release: ${name}@${version}`, 'heading')
+    report(`The package is published on npm and the Git tag v${version} exists. Only the GitHub release page is missing.`)
+    const action = await dependencies.choose([
+      { action: 'resume', label: `Finish by adding the GitHub release page for v${version}` },
+      { action: 'exit', label: 'Exit without making changes' },
+    ])
+    if (action !== 'resume') return
   }
   if (pendingVersion && pendingVersion !== version) {
     if (requested && !['current', 'major', 'minor', 'patch'].includes(requested.versionArgs[0])) {
@@ -596,7 +605,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
   }
   if (bootstrap && (bootstrap.name !== name || bootstrap.version !== version)) throw new Error(`Finish bootstrapping ${bootstrap.name}@${bootstrap.version} first.`)
   if (pending && (pending.name !== name || (distTag && distTag !== pending.publishConfig?.tag))) throw new Error('The release branch does not match the requested package or npm tag.')
-  if (versionParts(version).prerelease && !distTag && !pending?.publishConfig?.tag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
+  if ((requested || pendingVersion) && versionParts(version).prerelease && !distTag && !pending?.publishConfig?.tag) throw new Error(`Prerelease ${version} requires --tag <name>.\n${usage}`)
   const published = versions.includes(version)
   let sha = refs.release
   let source = head
@@ -667,7 +676,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
     report(`Deleting the temporary ${releaseBranch} branch from origin…`)
     await run('git', ['push', `--force-with-lease=${ref}:${sha}`, 'origin', `:${ref}`])
   }
-  const url = await ensureGithubRelease(dependencies, name, version, sha, published && !pending)
+  const url = await ensureGithubRelease(dependencies, name, version, sha, published && !pending && !!requested)
   report(`Release complete: ${name}@${version}`, 'heading')
   report(`GitHub: ${url}`)
   if (!published && !(await publishedVersions(run, name)).includes(version)) {
