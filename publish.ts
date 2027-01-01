@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { setTimeout } from 'node:timers/promises'
-import { promisify } from 'node:util'
+import { promisify, styleText } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { realpathSync } from 'node:fs'
 import { dispatch, releaseBranch } from './release-commit.ts'
@@ -706,6 +706,19 @@ async function main() {
   const terminal = createInterface({ input: process.stdin, output: process.stdout })
   let previous = ''
   let afterHeading = false
+  function runInteractiveNpm(args: string[], preload?: string) {
+    terminal.pause()
+    console.log(`\n${styleText('green', 'npm authentication')}\n`)
+    const result = spawnSync('npm', args, {
+      stdio: preload ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit',
+      env: preload ? { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} ${preload}` } : process.env,
+      encoding: 'utf8',
+    })
+    console.log()
+    terminal.resume()
+    if (result.error) throw result.error
+    return result
+  }
   try {
     await publish(args, {
       run: async (file, args) => (await exec(file, args, { maxBuffer: 64 * 1024 * 1024 })).stdout,
@@ -749,23 +762,12 @@ async function main() {
       },
       package: async () => JSON.parse(await readFile('package.json', 'utf8')),
       captureTrust(args) {
-        terminal.pause()
-        const preload = `--import=data:text/javascript,${encodeURIComponent(trustListener)}`
-        const result = spawnSync('npm', args, {
-          stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
-          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} ${preload}` },
-          encoding: 'utf8',
-        })
-        terminal.resume()
-        if (result.error) throw result.error
+        const result = runInteractiveNpm(args, `--import=data:text/javascript,${encodeURIComponent(trustListener)}`)
         if (result.status !== 0) throw new Error(`npm trust list failed (${result.signal ?? result.status}).`)
         return result.output[3]
       },
       interactiveNpm(args) {
-        terminal.pause()
-        const result = spawnSync('npm', args, { stdio: 'inherit' })
-        terminal.resume()
-        if (result.error) throw result.error
+        const result = runInteractiveNpm(args)
         if (result.status && args[0] === 'stage' && args[1] === 'approve') {
           throw new ApprovalFailed(`npm stage approve exited with status ${result.status}.`)
         }
