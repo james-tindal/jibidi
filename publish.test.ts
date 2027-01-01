@@ -478,10 +478,7 @@ test('published release recovery rebases local work only with consent and keeps 
     await f.git('commit', '-m', file)
   }
   const local = await f.git('rev-parse', 'HEAD')
-  f.dependencies.confirm = async message => {
-    assert.doesNotMatch(message, /rebase/i)
-    return true
-  }
+  f.dependencies.confirm = async message => assert.fail(`Unexpected confirmation: ${message}`)
   f.dependencies.choose = async choices => {
     assert.equal(choices[0].label, 'Finish the release and rebase your 2 local commits')
     return 'exit'
@@ -737,6 +734,10 @@ test('published release recovery never re-stages or recreates a missing tag', as
   f.state.releaseFailure = true
   await assert.rejects(f.release('patch'), /Retry only the GitHub release:\ngh release create v1.2.4/)
   f.state.releaseFailure = false
+  f.dependencies.confirm = async () => false
+  await assert.rejects(f.release('current'), /Release cancelled/)
+  assert.equal(f.state.releases.length, 0)
+  f.dependencies.confirm = async () => true
   await f.release('current')
   await f.release('current')
   assert.equal(f.state.releases.length, 1)

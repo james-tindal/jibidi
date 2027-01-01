@@ -667,7 +667,7 @@ export async function publish(args: string[], dependencies: Dependencies) {
     report(`Deleting the temporary ${releaseBranch} branch from origin…`)
     await run('git', ['push', `--force-with-lease=${ref}:${sha}`, 'origin', `:${ref}`])
   }
-  const url = await ensureGithubRelease(dependencies, name, version, sha, published)
+  const url = await ensureGithubRelease(dependencies, name, version, sha, published && !pending)
   report(`Release complete: ${name}@${version}`, 'heading')
   report(`GitHub: ${url}`)
   if (!published && !(await publishedVersions(run, name)).includes(version)) {
