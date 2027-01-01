@@ -705,6 +705,7 @@ async function main() {
   process.chdir(root)
   const terminal = createInterface({ input: process.stdin, output: process.stdout })
   let previous = ''
+  let afterHeading = false
   try {
     await publish(args, {
       run: async (file, args) => (await exec(file, args, { maxBuffer: 64 * 1024 * 1024 })).stdout,
@@ -718,6 +719,7 @@ async function main() {
         }
       },
       async choose(choices) {
+        afterHeading = false
         console.log('\nWhat would you like to do?\n')
         choices.forEach(({ label }, index) => console.log(`  ${index + 1}. ${label}`))
         for (;;) {
@@ -728,12 +730,15 @@ async function main() {
         }
       },
       async confirm(message, defaultYes = false) {
+        afterHeading = false
         const answer = (await terminal.question(`\n${message} ${defaultYes ? '[Y/n]' : '[y/N]'} `)).trim()
         return answer === '' ? defaultYes : /^(y|yes)$/i.test(answer)
       },
       report(message, kind) {
         if (message === previous) return
-        if (kind === 'heading') console.log(`${previous ? '\n' : ''}${message}\n`)
+        if (afterHeading || (kind === 'heading' && previous)) console.log()
+        afterHeading = kind === 'heading'
+        if (afterHeading) console.log(message)
         else console.log(message.split('\n').map(line => line ? `  ${line}` : '').join('\n'))
         previous = message
       },
